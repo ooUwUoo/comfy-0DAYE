@@ -46,8 +46,8 @@ words from the prefix widget + words from the trigger_text port (order preserved
 
 ## History
 
-- Keeps the latest **50** entries per key, de-duplicated (regular records compare with the newest entry; history-fallback write-back compares with the whole list)
-- In auto mode, when the history fallback produces a result different from the stored ones (e.g. after editing the prefix), the result is written back as the newest entry, so the panel/`history_list` shows the actual output; repeated runs do not pile up duplicates — only a changed prefix adds an entry
+- Keeps the latest **50** entries per key; **used entries are promoted to the top**: replaying an older entry (auto history fallback, explicit "历史" mode, or after filling it into the override box) moves it to index 0 — de-duplicated across the whole list, so the count never grows and no duplicate entries appear; only brand-new text adds an entry
+- When a new prefix is applied to an older entry, the bare body is remembered so switching prefixes restores it first instead of stacking ("new prefix, old prefix, body")
 - **Persisted** to `ComfyUI/user/0DAYE/text_cache_history.json` (user data folder — survives plugin updates/reinstalls) and automatically restored after a ComfyUI restart, so history in your workflows survives restarts
 - The node's built-in panel lists the entries with hover-to-read-full-text, plus `复制` (copy to clipboard) and `回填` (fill back into `override_text`) per row; the panel header has three clear buttons — `清空上框` (clear `prefix`), `清空下框` (clear `override_text`), `清空历史` (clear this node's history, including the on-disk file; irreversible); refreshes automatically after each run, and the panel restores its content directly after a restart
 

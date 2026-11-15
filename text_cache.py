@@ -33,7 +33,10 @@ mode=自动，清空它即可恢复直通（面板标题栏「清空下框」按
   - 按 history_key 分抽屉隔离。key = -1 表示「自动」：前端会在节点创建时把当前
     节点实例编号写入该 widget，使每个节点实例各自独立一份历史；填入具体数字则
     手动分组，相同数字共享同一份历史（API/CLI 直调未经过前端时 -1 兜底归 0 号）。
-  - 每抽屉最多 HISTORY_MAX（50）条，去重（与最新一条相同则不重复入列）。
+  - 每抽屉最多 HISTORY_MAX（50）条；「本次实际用过的文本」一律置顶（`_promote`）：
+    回放旧条目（自动③索引>0 / 显式历史模式 / 回填后运行）会移到 0 号位，整抽屉去重、
+    总数不增，因此不会产生重复条目；只有全新文本才新增（`_record`）。
+  - 自动③ 给旧条目拼上新前缀时记 wb=[裸主体, 拼好文本]，下次换前缀先还原裸主体，避免叠前缀。
   - 持久化到 ComfyUI/user/0DAYE/text_cache_history.json（新增条目/清空时原子写盘），重启自动恢复；
     面板标题栏「清空历史」按钮经 API 路由清当前节点抽屉（内存+磁盘同步）。
 """
@@ -166,6 +169,23 @@ def _record(texts, text):
         del texts[HISTORY_MAX:]
         return True
     return False
+
+
+def _promote(texts, text):
+    """把「本次实际用过的文本」提到首条（用过即置顶）。
+    - 已在首条：不动，返回 False（重复运行不写盘）
+    - 在抽屉其它位置：删掉那一条再插到 0，总数不变（回填旧条目不再产生重复）
+    - 抽屉里没有：插到 0 当新条目，沿用 50 条上限截断
+    """
+    if not text or (texts and texts[0] == text):
+        return False
+    if text in texts:
+        texts.remove(text)  # 只删第一个匹配
+        texts.insert(0, text)
+        return True
+    texts.insert(0, text)
+    del texts[HISTORY_MAX:]
+    return True
 
 
 def _pick(texts, history_index):
@@ -341,14 +361,16 @@ class TextCacheWithHistory(io.ComfyNode):
         bucket = _history_bucket_obj(history_key)
         texts = bucket["texts"]
 
-        # 模式只决定「主体」；触发词前缀在主体确定后统一拼（历史模式复用旧文，不重复入历史）
-        record = False  # 该主体是否需要记入历史（与旧逻辑一致：仅 自动①②/上游非空 记录）
-        from_history = False  # 主体是否来自历史回退（自动③），用于「拼出结果回写最新条」
+        # 模式只决定「主体」；触发词前缀在主体确定后统一拼
+        record = False  # 新主体是否需要入历史（自动①②/上游非空）
+        used_history = False  # 主体是否取自历史条目（自动③ / 显式历史模式）→ 用过即置顶
+        body_from_wb = False  # 主体是否由 wb 还原出的裸主体（首条回写产物）
         if mode == "上游":
             body = text
             record = bool(text)
         elif mode == "历史":
             body = _pick(texts, history_index)
+            used_history = True
         else:  # "自动" 及未知值兜底（旧值 auto/直通/手动 等一律走自动判定，安全）
             if override_text:
                 body = override_text
@@ -358,30 +380,34 @@ class TextCacheWithHistory(io.ComfyNode):
                 record = bool(text)
             else:
                 body = _pick(texts, history_index)
-                from_history = True
+                used_history = True
                 # 本条是之前回写过的「裸主体 + 旧前缀」：必须换回裸主体再拼，
                 # 否则改前缀后会叠成 "新前缀, 旧前缀, 主体"
                 if history_index == 0:
                     wb = bucket.get("wb")
                     if wb and texts and texts[0] == wb[1]:
                         body = wb[0]
+                        body_from_wb = True
 
         # 历史记的是拼接后的完整文本：保存节点历史回退同遍即可读到含触发词的最终 prompt
         out_text = _compose(body, prefix, trigger_text)
-        if record and _record(texts, out_text):
-            bucket.pop("wb", None)  # 新条目的主体是裸文本，回写标记作废
-            _save_history()  # 只在真正新增条目时落盘
-        elif from_history and history_index == 0 and out_text not in texts:
-            # 自动③ 历史回退：本次拼出的结果（如刚改过前缀）与历史首条不同 → 回写最新一条，
-            # 让面板/下游 history_list 显示的就是实际输出。只在用最新条时回写，避免打乱回放顺序。
-            # 去重：与抽屉内任一条相同就不写（关开关后回到裸文本、或来回切前缀都不会堆重复项），
-            # 同一前缀重复运行因首条已相同自然不再新增。
-            if _record(texts, out_text):
-                if body:
-                    bucket["wb"] = [body, out_text]  # 记下裸主体，供下次换前缀时还原
-                else:
-                    bucket.pop("wb", None)
-                _save_history()
+        if used_history:
+            changed = _promote(texts, out_text)  # 用过即置顶：含回放旧条目，不产生重复
+        elif record:
+            # 回填旧条目（override_text 命中已有文本）改为提升而非插重复；新文本才新增
+            changed = _promote(texts, out_text) if out_text in texts else _record(texts, out_text)
+        else:
+            changed = False
+        if changed:
+            # wb 只描述首条，且只在主体确定是裸文本时登记：
+            #   ① 未追加新前缀（out_text == body，含前缀关闭/前缀已在段首被早退）；
+            #   ② 主体由 wb 还原（裸主体 + 新前缀）。
+            # 其余（给来历不明的旧条目追加了新前缀）一律清空，避免下次错误还原。
+            if body and (out_text == body or body_from_wb):
+                bucket["wb"] = [body, out_text]  # 记下裸主体，供下次换前缀时还原
+            else:
+                bucket.pop("wb", None)
+            _save_history()  # 只在真正变更时落盘
 
         # 关键：必须带 ui 返回，否则后端 len(output_ui)>0 不成立 → 不广播 executed
         # 事件 → 前端历史面板永远收不到刷新数据。ui 的值必须是列表（后端会按可迭代展开）。
