@@ -90,10 +90,11 @@ from comfy.cli_args import args  # 新版 ComfyUI 顶层无 cli_args 模块（�
 from comfy_api.latest import io
 
 # 复用保存元数据节点的 CivitAI 参数串管线（同包模块；测试环境无包上下文时回退绝对导入）
+# jpeg_exif：JPEG 的 EXIF UserComment 公共写入口（与 SaveImageMetadata/ImageCompare 同约定）
 try:
-    from .save_image_metadata import _extract_info, build_parameters, _user_comment_bytes
+    from .save_image_metadata import _extract_info, build_parameters, jpeg_exif as _jpeg_exif
 except ImportError:  # pragma: no cover
-    from save_image_metadata import _extract_info, build_parameters, _user_comment_bytes
+    from save_image_metadata import _extract_info, build_parameters, jpeg_exif as _jpeg_exif
 
 # 会话级「内容寻址」共享 temp 存储：与 ImageCompare 共用同一份去重索引
 # （同一张图先经本节点（轻量模式）再进对比节点时，只落一份全分辨率 PNG）
@@ -273,18 +274,6 @@ def _png_metadata(pnginfo, prompt, extra_pnginfo, parameters=None):
     if extra_pnginfo is not None:
         for k, v in extra_pnginfo.items():
             pnginfo.add_text(k, json.dumps(v))
-
-
-def _jpeg_exif(parameters):
-    """JPEG 的 CivitAI 读取点：EXIF UserComment=A1111 参数串（与保存元数据节点同约定）。
-    UserComment 必须写进 EXIF 子 IFD（0x8769）——直接 exif[0x9286] 会落根 IFD，
-    部分解析器按规范只读子 IFD（2026-10-24 Pillow 实测）。
-    EXIF 单段 ~64KB 限制，故只嵌参数串不嵌工作流。"""
-    if args.disable_metadata or not parameters:
-        return None
-    exif = Image.Exif()
-    exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(parameters)  # EXIF-IFD.UserComment
-    return exif
 
 
 def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=True):

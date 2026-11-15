@@ -66,6 +66,14 @@ function viewURL(item) {
   return app.api?.apiURL ? app.api.apiURL(`/view?${q}`) : `/view?${q}`;
 }
 
+// JPG 下载 URL（本插件路由：后端由全分辨率 PNG 即时转码，EXIF UserComment 嵌 CivitAI 参数串）
+function jpgURL(item) {
+  const q = `filename=${encodeURIComponent(item.filename)}&subfolder=${encodeURIComponent(item.subfolder || "")}&fmt=jpg`;
+  return app.api?.apiURL
+    ? app.api.apiURL(`/comfy_0DAYE/image_compare/download?${q}`)
+    : `/comfy_0DAYE/image_compare/download?${q}`;
+}
+
 // —— 构建面板 DOM ——
 function makeDom() {
   ensureStyle();
@@ -316,6 +324,26 @@ async function saveImage(node, item, tag) {
   }
 }
 
+// 保存 JPG（内嵌 CivitAI 参数串，不含工作流 JSON）：后端从全分辨率 PNG 即时转码，
+// 文件名与源 PNG 同名换扩展名（与图像缓存节点的 0DAYE_cache_* 命名习惯对齐）
+async function saveJpg(node, item, tag) {
+  try {
+    const src = item.full || item;
+    const r = await fetch(jpgURL(src));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(src.filename || `0DAYE_${tag}`).replace(/\.[^.]+$/, "")}.jpg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    flashInfo(node._odCmp, `${tag} 已保存 JPG（含参数）`);
+  } catch (e) {
+    alert(`保存 ${tag} JPG 失败：${e.message}`);
+  }
+}
+
 function openImage(item) {
   // 新标签页打开全分辨率原图（与「保存」同源：full 缺失时=预览文件本身即全分辨率）
   window.open(viewURL(item.full || item), "_blank");
@@ -366,11 +394,13 @@ function openContextMenu(node, ev) {
   addItem("打开 A 图像", () => openImage(a));
   addItem("复制 A 到剪贴板", () => copyImage(node, a, "A"));
   addItem("保存 A 图片", () => saveImage(node, a, "A"));
+  addItem("保存左侧 JPG（含参数）", () => saveJpg(node, a, "左侧"));
   if (b) {
     addSep();
     addItem("打开 B 图像", () => openImage(b));
     addItem("复制 B 到剪贴板", () => copyImage(node, b, "B"));
     addItem("保存 B 图片", () => saveImage(node, b, "B"));
+    addItem("保存右侧 JPG（含参数）", () => saveJpg(node, b, "右侧"));
   }
 
   document.body.appendChild(menu);
@@ -457,6 +487,7 @@ app.registerExtension({
           { content: "打开 A 图像", callback: () => openImage(a) },
           { content: "复制 A 到剪贴板", callback: () => copyImage(this, a, "A") },
           { content: "保存 A 图片", callback: () => saveImage(this, a, "A") },
+          { content: "保存左侧 JPG（含参数）", callback: () => saveJpg(this, a, "左侧") },
         );
       }
       if (b) {
@@ -464,6 +495,7 @@ app.registerExtension({
           { content: "打开 B 图像", callback: () => openImage(b) },
           { content: "复制 B 到剪贴板", callback: () => copyImage(this, b, "B") },
           { content: "保存 B 图片", callback: () => saveImage(this, b, "B") },
+          { content: "保存右侧 JPG（含参数）", callback: () => saveJpg(this, b, "右侧") },
         );
       }
       if (items.length) {

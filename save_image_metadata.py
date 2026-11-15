@@ -917,6 +917,20 @@ def _user_comment_bytes(text):
         return b"UNICODE\x00" + text.encode("utf-16")
 
 
+def jpeg_exif(parameters):
+    """JPEG 的 CivitAI 读取点：EXIF UserComment=A1111 参数串（公共写入口，
+    保存元数据 / 图像缓存预览 / 图像对比三个节点共用同一约定）。
+    UserComment 必须写进 EXIF 子 IFD（0x8769）——直接 exif[0x9286] 会落根 IFD，
+    部分解析器按规范只读子 IFD（2026-10-24 Pillow 实测）。
+    参数串为空或 disable_metadata 时返回 None，调用方不要传 exif 参数
+    （部分 Pillow 版本对 exif=None 会走 len(exif) 路径直接抛 TypeError）。"""
+    if args.disable_metadata or not parameters:
+        return None
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(parameters)
+    return exif
+
+
 # ---------------------------------------------------------------------------
 # 脱敏（保存前默认开启：防止 API key / token / 路径用户名 随元数据外泄）
 # ---------------------------------------------------------------------------

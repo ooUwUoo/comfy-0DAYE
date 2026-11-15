@@ -34,6 +34,7 @@ ui 数据约定（前端 image_compare.js 消费）：
 
 import json
 import os
+from io import BytesIO
 
 import numpy as np
 import torch
@@ -52,10 +53,11 @@ except ImportError:  # pragma: no cover  离线测试/非包上下文
     from shared_temp_store import save_shared_png
 
 # CivitAI/A1111 参数串管线（与保存元数据/缓存节点同源；模型哈希走 .sha256 边车缓存）
+# jpeg_exif：JPEG 的 EXIF UserComment 公共写入口（与保存元数据/缓存节点同一约定）
 try:
-    from .save_image_metadata import _extract_info, build_parameters
+    from .save_image_metadata import _extract_info, build_parameters, jpeg_exif
 except ImportError:  # pragma: no cover
-    from save_image_metadata import _extract_info, build_parameters
+    from save_image_metadata import _extract_info, build_parameters, jpeg_exif
 
 # 预览分辨率上限：2048 在 16G 显存机器上清晰度足够、传输解码开销小一个量级；PNG 无损（官方原生格式）
 PREVIEW_MAX_SIDE = 2048
@@ -177,6 +179,43 @@ def _save_temp_preview(t, prefix, prompt=None, extra_pnginfo=None, parameters=No
         return {**_view_item(prev_path), "orig_width": orig_w, "orig_height": orig_h,
                 "full": full_item}
     return {**full_item, "orig_width": orig_w, "orig_height": orig_h, "full": None}
+
+
+def temp_png_to_jpg(filename, subfolder="", quality=95):
+    """ComfyUI temp 下的全分辨率 PNG → 带 CivitAI 参数串 EXIF 的 JPG 字节流（不落盘）。
+
+    参数串读自执行时写入的 PNG tEXt。parameters 块，只取该键不取 workflow——
+    JPG/EXIF 本身也放不下工作流 JSON，故导出结果恒不含工作流。
+    路径只允许 temp 目录内部（前端 filename/subfolder 来自 ui，仍按不可信输入校验）。
+    返回 bytes；路径非法/文件不存在/转码失败返回 None。
+    """
+    temp_dir = os.path.abspath(folder_paths.get_temp_directory())
+    if not isinstance(filename, str) or not filename or os.path.basename(filename) != filename:
+        return None
+    subfolder = subfolder if isinstance(subfolder, str) else ""
+    path = os.path.abspath(os.path.join(temp_dir, subfolder, filename))
+    try:
+        if os.path.commonpath([path, temp_dir]) != temp_dir:
+            return None
+    except ValueError:  # 跨盘符等无法比较路径
+        return None
+    if not os.path.isfile(path):
+        return None
+    try:
+        with Image.open(path) as im:
+            params = (getattr(im, "text", None) or {}).get("parameters") \
+                or im.info.get("parameters") or ""
+            pil = im.convert("RGB")  # convert 恒返回副本，with 块关闭后仍可用；alpha 自然丢弃
+        buf = BytesIO()
+        exif = jpeg_exif(params)
+        kw = {"quality": quality}
+        if exif is not None:
+            kw["exif"] = exif
+        pil.save(buf, "JPEG", **kw)
+        return buf.getvalue()
+    except Exception as e:
+        print(f"[ImageCompare] 警告：预览图转 JPG 失败：{e}")
+        return None
 
 
 def _concat_horizontal(a, b):

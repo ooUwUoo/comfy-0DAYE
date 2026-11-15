@@ -1,4 +1,5 @@
 import math
+import os
 import re
 import torch
 import numpy as np
@@ -21,7 +22,7 @@ from .save_image_metadata import (
     load_prefix_state as _sim_load_prefix_state,
     save_prefix_state as _sim_save_prefix_state,
 )
-from .image_compare import ImageCompare
+from .image_compare import ImageCompare, temp_png_to_jpg as _image_compare_temp_jpg
 from .image_scaling import ImageScaling
 from .image_cache_preview import (
     ImageCachePreview,
@@ -610,6 +611,25 @@ async def _image_cache_download_route(request):
     return web.FileResponse(
         path,
         headers={"Content-Disposition": f'attachment; filename="0DAYE_cache_{safe_gid}.png"'})
+
+
+# 图像对比：全分辨率 PNG 即时转为 JPG 下载（右键「保存左侧/右侧 JPG」）。
+# 参数串读自 PNG tEXt.parameters 并写进 EXIF UserComment（与缓存预览节点同一写入口），
+# 不嵌工作流 JSON；不落盘，Content-Disposition=attachment 强制走浏览器下载。
+@PromptServer.instance.routes.get("/comfy_0DAYE/image_compare/download")
+async def _image_compare_download_route(request):
+    if request.query.get("fmt", "jpg") != "jpg":
+        raise web.HTTPNotFound()
+    filename = request.query.get("filename", "")
+    data = _image_compare_temp_jpg(filename, request.query.get("subfolder", ""))
+    if data is None:
+        raise web.HTTPNotFound()
+    # 文件名沿用源 PNG 的 stem（0DAYE_Compare_A_00001_ → .jpg）；净化防引号破坏 header
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    safe = re.sub(r"[^0-9A-Za-z_\-]", "", stem)[:96] or "image"
+    return web.Response(
+        body=data, content_type="image/jpeg",
+        headers={"Content-Disposition": f'attachment; filename="{safe}.jpg"'})
 
 
 # 图像缓存预览：在系统文件管理器中定位并选中缓存图片（右键菜单「打开图片路径」）
