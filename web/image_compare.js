@@ -394,13 +394,13 @@ function openContextMenu(node, ev) {
   addItem("打开 A 图像", () => openImage(a));
   addItem("复制 A 到剪贴板", () => copyImage(node, a, "A"));
   addItem("保存 A 图片", () => saveImage(node, a, "A"));
-  addItem("保存左侧 JPG（含参数）", () => saveJpg(node, a, "左侧"));
+  addItem("保存 A JPG（含参数）", () => saveJpg(node, a, "A"));
   if (b) {
     addSep();
     addItem("打开 B 图像", () => openImage(b));
     addItem("复制 B 到剪贴板", () => copyImage(node, b, "B"));
     addItem("保存 B 图片", () => saveImage(node, b, "B"));
-    addItem("保存右侧 JPG（含参数）", () => saveJpg(node, b, "右侧"));
+    addItem("保存 B JPG（含参数）", () => saveJpg(node, b, "B"));
   }
 
   document.body.appendChild(menu);
@@ -487,7 +487,7 @@ app.registerExtension({
           { content: "打开 A 图像", callback: () => openImage(a) },
           { content: "复制 A 到剪贴板", callback: () => copyImage(this, a, "A") },
           { content: "保存 A 图片", callback: () => saveImage(this, a, "A") },
-          { content: "保存左侧 JPG（含参数）", callback: () => saveJpg(this, a, "左侧") },
+          { content: "保存 A JPG（含参数）", callback: () => saveJpg(this, a, "A") },
         );
       }
       if (b) {
@@ -495,7 +495,7 @@ app.registerExtension({
           { content: "打开 B 图像", callback: () => openImage(b) },
           { content: "复制 B 到剪贴板", callback: () => copyImage(this, b, "B") },
           { content: "保存 B 图片", callback: () => saveImage(this, b, "B") },
-          { content: "保存右侧 JPG（含参数）", callback: () => saveJpg(this, b, "右侧") },
+          { content: "保存 B JPG（含参数）", callback: () => saveJpg(this, b, "B") },
         );
       }
       if (items.length) {
