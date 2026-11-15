@@ -477,7 +477,7 @@ app.api?.addEventListener?.("executed", (e) => {
 // deriveWidgetSurfaces 的 canvas 面只读顶层 w.advanced（不读 options.advanced），
 // 故不动 _visibility.surfaces.canvas 时旧版天然平铺可点，与「LiteGraph 全平铺零副作用」一致。
 // 与后端 advanced=True 清单保持一致：mode、history_key、history_index。
-// prefix 已退出高级区（显隐交给 prefix_switch 开关，见 applyPrefixVisibility）。
+// prefix 已退出高级区（常显；prefix_switch 只管后端是否拼接）。
 const ADV_WIDGETS = ["mode", "history_key", "history_index"];
 function applyAdvancedFallback(node) {
   for (const nm of ADV_WIDGETS) {
@@ -493,31 +493,12 @@ function applyAdvancedFallback(node) {
   }
 }
 
-// prefix 文本框显隐（对齐 Josia 编码器的 negative_switch 模式）：
-// 核心 = prefixWidget.hidden = !prefix_switch.value；hidden 是引擎无关原生字段，
-// 两引擎都会跳过该行、下方 override_text 上移吃掉空间，无需手动算节点高度。
-// 三时机应用（对抗引擎挂载重置与工作流重载覆盖）：
-//   ① onNodeCreated 初始化 + requestAnimationFrame 再一次（Vue 挂载可能重置 hidden）；
-//   ② prefix_switch 的 callback 包装：先调原 callback 再应用；
-//   ③ configure 加载后再应用一次（widget 值先被恢复，不重算 hidden 会按默认重现）。
-// 注意：开关回调里 this 是 widget 而非 node，用闭包 node 传入。
-function applyPrefixVisibility(node) {
-  const sw = node.widgets?.find((w) => w.name === "prefix_switch");
-  const pf = node.widgets?.find((w) => w.name === "prefix");
-  if (!sw || !pf) return;
-  pf.hidden = !sw.value;
-  try { node.setDirtyCanvas(true, true); } catch (_) {}
-}
-function hookPrefixSwitchCallback(node) {
-  const sw = node.widgets?.find((w) => w.name === "prefix_switch");
-  if (!sw || sw._odPrefixHooked) return;
-  sw._odPrefixHooked = true;
-  const orig = sw.callback;
-  sw.callback = function (v, ...args) {
-    if (orig) orig.call(this, v, ...args);
-    applyPrefixVisibility(node); // 闭包：callback 里 this 是 widget
-  };
-}
+// prefix 文本框常显（不再随 prefix_switch 收起）：
+// 旧实现写 prefixWidget.hidden 收起该行，但 prefix 是多行 STRING → 前端 1.59 走 DOM textarea
+// （addMultilineWidget），widget.value 由 readDomWidgetValue(options.getValue) 从元素读取；
+// 反复切换 hidden 会导致元素卸载重建、取值指针停留在旧元素，排队时提交的 prefix 变成空串
+// （界面有字、工作流 json 有字、prompt 里却是 ""）。常显后元素只挂载一次，取值恒正确。
+// prefix_switch 只保留后端语义：关闭时前缀不参与拼接（text_cache.py），框内文本永不清空。
 
 // —— Vue 连线端点校正（2026-10-23 两次失败后重写，勿删）——
 // 现象：prefix / override_text 接线后，连线端点偏离端口圆点（prefix 偏上 ~14px、override 偏下 ~12px），
@@ -638,9 +619,6 @@ app.registerExtension({
       attachPanel(this);
       installPosSync(this); // Vue 连线端点校正（接线/折叠后行变位，见 syncWidgetInputPos）
       applyAdvancedFallback(this);
-      hookPrefixSwitchCallback(this);
-      applyPrefixVisibility(this);
-      requestAnimationFrame(() => applyPrefixVisibility(this)); // Vue 挂载可能重置 hidden，下一帧固化
       // 新建节点统一为实测默认尺寸 314×448；
       // 加载工作流走 configure（size 随后被保存值覆盖），不受影响。
       try { this.setSize([DEFAULT_W, DEFAULT_H]); } catch (_) {}
@@ -672,8 +650,6 @@ app.registerExtension({
       if (this._odHp) applyPanelRootH(this._odHp);
       installPosSync(this); // 幂等；兼兜引擎现场切换伴随的节点重建
       applyAdvancedFallback(this);
-      hookPrefixSwitchCallback(this);
-      applyPrefixVisibility(this);
       installCollapseFit(this); // 幂等；兼兜引擎现场切换伴随的节点重建
       return ra;
     };
@@ -689,8 +665,6 @@ app.registerExtension({
         applyPanelRootH(this._odHp); // Vue 模式 root 像素高随 p.h 恢复
       }
       applyAdvancedFallback(this);
-      hookPrefixSwitchCallback(this);
-      applyPrefixVisibility(this);
       installPosSync(this); // 加载后按当前 DOM 重测连线端点（幂等）
       installCollapseFit(this); // 只装访问器不收缩：加载节点尊重保存尺寸，后续手动折叠才收缩
       refreshHistory(this); // configure 后 widget 值（含 history_key）已就位，再拉一次历史

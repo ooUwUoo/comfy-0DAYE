@@ -22,10 +22,14 @@ NTFS 硬链接（os.link）在自己命名规则下零拷贝落地——各节�
 """
 
 import hashlib
+import io
 import os
+import struct
 import threading
+import zlib
 
 import numpy as np
+from PIL import Image
 
 _LOCK = threading.RLock()
 _FILES = {}  # 去重键（像素哈希）-> 首个落盘文件绝对路径（硬链接源；会话级索引）
@@ -83,3 +87,72 @@ def forget(path):
         for k, v in list(_FILES.items()):
             if v == path:
                 _FILES.pop(k, None)
+
+
+# ---------------------------------------------------------------------------
+# PNG 编码复用缓存（2026-11-13）
+#
+# 背景：SaveImageMetadata 与 ImageCachePreview 串联时，同一张图会被两边各自做一次
+# 全分辨率 PNG 压缩。这里按「像素哈希 + 像素形状 + 图像模式 + 压缩等级」缓存**不含
+# 任何 tEXt/iTXt** 的 PNG 字节；各节点取出后各自插入自己的文本块再写盘（纯字节拼接，
+# IDAT 不重新编码）。因此每个文件内嵌的都是本节点自己的元数据，不存在「复用别人成品
+# 文件导致元数据错位」的问题，也不使用硬链接。
+#
+# 约束：调用方必须传入同一量化口径的 uint8 数组（np.clip(x*255,0,255).astype(uint8)），
+# 各自节点已按此口径转换；不匹配只是缓存不命中（多编码一次），不会产生错误数据。
+# ---------------------------------------------------------------------------
+
+PNG_COMPRESS_LEVEL = 4  # 与官方 SaveImage 一致；实测 level 6 慢 35~40%，level 9 慢数倍
+_PNG_BYTES_MAX = 4      # 会话内最多缓存 4 张（1024² 约 1.5MB/张），足够覆盖串联复用
+_PNG_BYTES = {}         # (像素哈希, shape, mode, 压缩等级) -> 无文本 PNG 字节
+_PNG_LOCK = threading.RLock()
+
+
+def pixel_hash_u8(arr):
+    """uint8 [H,W,C] 数组 → sha1 十六进制（与 pixel_hash 同一量化结果的字节口径）。"""
+    return hashlib.sha1(np.ascontiguousarray(arr).tobytes()).hexdigest()
+
+
+def png_bytes_cached(arr, pil, compress_level=PNG_COMPRESS_LEVEL):
+    """uint8 数组 + 对应 PIL 图 → 不含文本块的 PNG 字节；同像素同参数只编码一次。"""
+    key = (pixel_hash_u8(arr), arr.shape, pil.mode, int(compress_level))
+    with _PNG_LOCK:
+        hit = _PNG_BYTES.get(key)
+    if hit is not None:
+        return hit
+    buf = io.BytesIO()
+    pil.save(buf, "PNG", compress_level=int(compress_level))
+    data = buf.getvalue()
+    with _PNG_LOCK:
+        _PNG_BYTES[key] = data
+        while len(_PNG_BYTES) > _PNG_BYTES_MAX:
+            _PNG_BYTES.pop(next(iter(_PNG_BYTES)))
+    return data
+
+
+def _png_chunk(cid, payload):
+    """单个 PNG 块：长度 + 类型 + 数据 + CRC32。"""
+    return (struct.pack(">I", len(payload)) + cid + payload
+            + struct.pack(">I", zlib.crc32(cid + payload) & 0xFFFFFFFF))
+
+
+def png_with_text(png, pnginfo):
+    """把 PngInfo 的文本块（tEXt/iTXt/zTXt）插到 IHDR 之后，IDAT 原样复用。
+    文本编码交给 Pillow 的 PngInfo（非 latin-1 自动落 iTXt），与直接 img.save 一致。"""
+    chunks = getattr(pnginfo, "chunks", None)
+    if not chunks:
+        return png
+    extra = b"".join(_png_chunk(cid, payload) for cid, payload, _after in chunks
+                     if cid in (b"tEXt", b"iTXt", b"zTXt"))
+    if not extra:
+        return png
+    ihdr_len = int.from_bytes(png[8:12], "big")
+    pos = 8 + 4 + 4 + ihdr_len + 4  # 签名 + IHDR（长度/类型/数据/CRC）
+    return png[:pos] + extra + png[pos:]
+
+
+def write_png(path, arr, pil, pnginfo=None, compress_level=PNG_COMPRESS_LEVEL):
+    """按内容复用编码结果 → 插入本节点自己的文本块 → 写盘（编码缓存命中时省一次压缩）。"""
+    data = png_with_text(png_bytes_cached(arr, pil, compress_level), pnginfo)
+    with open(path, "wb") as f:
+        f.write(data)

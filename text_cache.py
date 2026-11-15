@@ -72,6 +72,12 @@ def _load_history():
                 texts = [t for t in texts if isinstance(t, str) and t][:HISTORY_MAX]
                 if texts:
                     out[key] = {"texts": texts}
+                    # 回写标记：[裸主体, 拼好后的文本]；texts[0] 必须仍是那一条才有效
+                    wb = v.get("wb") if isinstance(v, dict) else None
+                    if (isinstance(wb, list) and len(wb) == 2
+                            and all(isinstance(x, str) and x for x in wb)
+                            and texts[0] == wb[1]):
+                        out[key]["wb"] = wb
     return out
 
 
@@ -80,8 +86,18 @@ _HISTORY = _load_history()
 
 
 def _save_history():
-    """原子写盘（先 tmp 后替换，防写一半损坏）；只存非空抽屉。写失败仅告警，不影响执行。"""
-    data = {str(k): v["texts"] for k, v in _HISTORY.items() if v.get("texts")}
+    """原子写盘（先 tmp 后替换，防写一半损坏）；只存非空抽屉。写失败仅告警，不影响执行。
+    有回写标记的抽屉存 {"texts": [...], "wb": [裸主体, 拼好文本]}，其余存纯列表（兼容旧文件）。"""
+    data = {}
+    for k, v in _HISTORY.items():
+        texts = v.get("texts")
+        if not texts:
+            continue
+        wb = v.get("wb")
+        if isinstance(wb, list) and len(wb) == 2:
+            data[str(k)] = {"texts": texts, "wb": wb}
+        else:
+            data[str(k)] = texts
     try:
         os.makedirs(USER_DATA_DIR, exist_ok=True)
         tmp = _HISTORY_FILE + ".tmp"
@@ -119,10 +135,15 @@ def clear_history(key):
     return existed
 
 
-def _history_bucket(key):
+def _history_bucket_obj(key):
+    """抽屉对象（含 texts 与可选 wb 回写标记）；key 兜底规则同下。"""
     if key is None or key < 0:
         key = 0  # 兜底：前端正常会把 -1 替换成节点实例 id；API 直调时归 0 号抽屉
-    return _HISTORY.setdefault(key, {"texts": []})["texts"]
+    return _HISTORY.setdefault(key, {"texts": []})
+
+
+def _history_bucket(key):
+    return _history_bucket_obj(key)["texts"]
 
 
 def latest_history_text(history_key):
@@ -244,7 +265,7 @@ class TextCacheWithHistory(io.ComfyNode):
                     "prefix",
                     multiline=True,
                     default="",
-                    # 显隐由 prefix_switch 开关控制
+                    # 常显（不再随开关收起）：隐藏 DOM 文本框会导致排队时取值丢失
                     tooltip=(
                         "触发词前缀（手动，逗号或换行分隔多个）：开关开启时拼在最终输出段首，与模式无关；"
                         "可随时增删改，冻结 override_text 后改这里也立即生效（面板「清空上框」一键清空）。"
@@ -317,10 +338,12 @@ class TextCacheWithHistory(io.ComfyNode):
         if not prefix_switch:
             prefix = ""
 
-        texts = _history_bucket(history_key)
+        bucket = _history_bucket_obj(history_key)
+        texts = bucket["texts"]
 
         # 模式只决定「主体」；触发词前缀在主体确定后统一拼（历史模式复用旧文，不重复入历史）
         record = False  # 该主体是否需要记入历史（与旧逻辑一致：仅 自动①②/上游非空 记录）
+        from_history = False  # 主体是否来自历史回退（自动③），用于「拼出结果回写最新条」
         if mode == "上游":
             body = text
             record = bool(text)
@@ -335,11 +358,30 @@ class TextCacheWithHistory(io.ComfyNode):
                 record = bool(text)
             else:
                 body = _pick(texts, history_index)
+                from_history = True
+                # 本条是之前回写过的「裸主体 + 旧前缀」：必须换回裸主体再拼，
+                # 否则改前缀后会叠成 "新前缀, 旧前缀, 主体"
+                if history_index == 0:
+                    wb = bucket.get("wb")
+                    if wb and texts and texts[0] == wb[1]:
+                        body = wb[0]
 
         # 历史记的是拼接后的完整文本：保存节点历史回退同遍即可读到含触发词的最终 prompt
         out_text = _compose(body, prefix, trigger_text)
         if record and _record(texts, out_text):
+            bucket.pop("wb", None)  # 新条目的主体是裸文本，回写标记作废
             _save_history()  # 只在真正新增条目时落盘
+        elif from_history and history_index == 0 and out_text not in texts:
+            # 自动③ 历史回退：本次拼出的结果（如刚改过前缀）与历史首条不同 → 回写最新一条，
+            # 让面板/下游 history_list 显示的就是实际输出。只在用最新条时回写，避免打乱回放顺序。
+            # 去重：与抽屉内任一条相同就不写（关开关后回到裸文本、或来回切前缀都不会堆重复项），
+            # 同一前缀重复运行因首条已相同自然不再新增。
+            if _record(texts, out_text):
+                if body:
+                    bucket["wb"] = [body, out_text]  # 记下裸主体，供下次换前缀时还原
+                else:
+                    bucket.pop("wb", None)
+                _save_history()
 
         # 关键：必须带 ui 返回，否则后端 len(output_ui)>0 不成立 → 不广播 executed
         # 事件 → 前端历史面板永远收不到刷新数据。ui 的值必须是列表（后端会按可迭代展开）。

@@ -97,10 +97,12 @@ except ImportError:  # pragma: no cover
 
 # 会话级「内容寻址」共享 temp 存储：与 ImageCompare 共用同一份去重索引
 # （同一张图先经本节点（轻量模式）再进对比节点时，只落一份全分辨率 PNG）
+# write_png：全分辨率 PNG 编码复用缓存（与 SaveImageMetadata 串联时同像素只压缩一次，
+# 各自插入自己的 tEXt 元数据，互不覆盖）
 try:
-    from .shared_temp_store import save_shared_png, pixel_hash
+    from .shared_temp_store import save_shared_png, pixel_hash, write_png
 except ImportError:  # pragma: no cover
-    from shared_temp_store import save_shared_png, pixel_hash
+    from shared_temp_store import save_shared_png, pixel_hash, write_png
 
 POOL_MAX = 300          # 全局图片池上限（组）；超出按 LRU 淘汰最旧
 HISTORY_MAX = 50        # 每个抽屉（节点）最多保留的条目数
@@ -222,18 +224,29 @@ def _norm_key(key):
     return 0 if key < 0 else key
 
 
-def _to_pil(t):
-    """[H,W,C] float 0-1 tensor → PIL（4 通道保留 RGBA 以便透明图存 PNG，其余统一 RGB）。
-    float() 先兜底：半精度/bfloat16 张量直接转 numpy 会出错。"""
+def _to_u8(t):
+    """[H,W,C] float 0-1 tensor → uint8 数组（4 通道保留 alpha）。
+    float() 先兜底：半精度/bfloat16 张量直接转 numpy 会出错。
+    注释补充：该量化口径同时是全分辨率 PNG 编码复用缓存的内容键，勿随意改动。"""
     arr = np.clip(t.detach().float().cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
     if arr.ndim == 2:
         arr = arr[..., None]
+    return arr
+
+
+def _pil_of_u8(arr):
+    """uint8 数组 → PIL（4 通道保留 RGBA 以便透明图存 PNG，其余统一 RGB）。"""
     c = arr.shape[2]
     if c == 4:
         return Image.fromarray(arr, "RGBA")
     if c == 1:
         return Image.fromarray(arr[..., 0], "L").convert("RGB")
     return Image.fromarray(arr[..., :3], "RGB")
+
+
+def _to_pil(t):
+    """[H,W,C] float 0-1 tensor → PIL（4 通道保留 RGBA 以便透明图存 PNG，其余统一 RGB）。"""
+    return _pil_of_u8(_to_u8(t))
 
 
 def _fit(pil, max_side):
@@ -284,7 +297,8 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
              （零拷贝，磁盘只占一份；与 ImageCompare 共享同一份索引）。两者右键都能
              「保存 PNG 原图 / 保存 JPG」。"""
     try:
-        pil = _to_pil(t)
+        u8 = _to_u8(t)
+        pil = _pil_of_u8(u8)
         orig_w, orig_h = pil.size
         prev = _fit(pil, PREVIEW_MAX_SIDE)
         thumb = _fit(prev, THUMB_MAX_SIDE)
@@ -310,8 +324,10 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
         pnginfo = PngInfo()
         _png_metadata(pnginfo, prompt, extra_pnginfo, parameters)
 
-        def _write_full(path, _pil=pil, _pi=pnginfo):
-            _pil.save(path, "PNG", pnginfo=_pi)
+        def _write_full(path, _arr=u8, _pil=pil, _pi=pnginfo):
+            # 经会话级编码缓存：与 SaveImageMetadata 同像素时只压缩一次，
+            # 文本块（prompt/workflow/parameters）仍在本次落盘时单独插入，元数据不串味
+            write_png(path, _arr, _pil, _pi)
 
         if store_full:
             # 完整模式：永久 _f 也经共享存储——命中时硬链接零拷贝（与对比节点 A 图

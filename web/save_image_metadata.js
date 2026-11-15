@@ -121,19 +121,21 @@ function ensurePrefixStyle() {
     el.textContent = `
     .od-px{width:calc(100% - 20px);margin:0 10px;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;border-top:1px solid #33333c;background:#16161b;overflow:hidden;}
-    .od-px-head{flex:none;display:flex;align-items:center;gap:6px;height:20px;}
-    .od-px-title{flex:none;font-size:11px;color:#9aa0a8;}
+    .od-px-head{flex:none;display:flex;align-items:center;gap:6px;height:20px;min-width:0;}
+    .od-px-title{flex:none;min-width:0;font-size:11px;color:#9aa0a8;overflow:hidden;
+      text-overflow:ellipsis;white-space:nowrap;}
     .od-px-badge{flex:none;display:none;font-size:10px;color:#e0a33a;}
     .od-px-badge.on{display:inline;}
     .od-px-spacer{flex:1 1 auto;}
-    .od-px-btn{flex:none;height:22px;padding:0 8px;border:1px solid #4a4a55;background:#26262d;
-      color:#cfcfd6;border-radius:3px;font-size:11px;cursor:pointer;}
+    .od-px-btn{flex:0 1 auto;min-width:0;height:22px;padding:0 8px;border:1px solid #4a4a55;background:#26262d;
+      color:#cfcfd6;border-radius:3px;font-size:11px;cursor:pointer;overflow:hidden;
+      text-overflow:ellipsis;white-space:nowrap;}
     .od-px-btn:hover:not(:disabled){border-color:#7a7a88;background:#33333c;}
     .od-px-btn:disabled{opacity:.4;cursor:default;}
     .od-px-btn.primary{border-color:#3f6ea8;background:#1e3350;color:#cfe2ff;}
     .od-px-btn.primary:hover:not(:disabled){border-color:#5a8fd0;background:#264266;}
     .od-px-btn.small{height:16px;padding:0 5px;font-size:9px;}
-    .od-px-ddrow{flex:none;display:flex;align-items:center;gap:4px;height:22px;}
+    .od-px-ddrow{flex:none;display:flex;align-items:center;gap:4px;height:22px;min-width:0;}
     .od-px-dd{flex:1 1 0;min-width:0;height:22px;display:flex;align-items:center;padding:0 6px;
       border:1px solid #46464f;background:#22222a;color:#cfcfd6;border-radius:3px;font-size:11px;
       cursor:pointer;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
@@ -892,8 +894,11 @@ function attachPrefixHelper(node) {
     // 主动推一次，否则面板停在 50px 兜底值上（折叠态会裁掉下拉行）。arrange 内部在内容超出节点时
     // 还会自动把节点长高，正好补齐 ensurePanelSpace 的差额。
     function nudgeLayout(delay = 0) {
-        if (isVueNodes()) return;
         const run = () => {
+            // 重排时机顺便重新校验尺寸：新建时 node.size 可能还是 [0,0]，等两拍定时器落定后
+            // 这里再跑一次就能从「百分比兜底」切到「像素钉宽」，不需要额外的挂载后一次性路径。
+            applyPxRootH();
+            if (isVueNodes()) return;
             try { node.arrange?.(); } catch (_) {}
             node.graph?.setDirtyCanvas?.(true, true);
         };
@@ -901,6 +906,21 @@ function attachPrefixHelper(node) {
     }
 
     function applyPxRootH() {
+        // 宽度唯一来源仍是 CSS 的 calc(100% - 20px) + margin:0 10px；
+        // 仅当 node.size[0] 有效时用内联像素宽覆盖（总宽 = 10 + (nodeW-20) + 10 = 节点宽）。
+        // 尺寸无效（新建瞬间的 [0,0]、被引擎临时置 0 等）一律清回内联宽 → 回落百分比，
+        // 绝不写入 max(1, 负数) 这类钉死值（那会把面板压成 1px 宽、内容被 overflow 裁没）。
+        const nw = Number(Array.isArray(node.size) ? node.size[0] : 0) || 0;
+        const w = nw >= 80 ? Math.round(nw - 20) : 0;
+        if (w > 0) {
+            s.root.style.width = `${w}px`;
+            s.root.style.minWidth = `${w}px`;
+            s.root.style.maxWidth = `${w}px`;
+        } else {
+            s.root.style.width = "";
+            s.root.style.minWidth = "";
+            s.root.style.maxWidth = "";
+        }
         if (isVueNodes()) {
             s.root.style.flex = "none";
             s.root.style.height = `${s.h}px`;
@@ -908,6 +928,17 @@ function attachPrefixHelper(node) {
             s.root.style.flex = "";
             s.root.style.height = "";
         }
+    }
+
+    // 节点被拖右下角缩放时重钉宽度（不是一次性路径：每次尺寸变化都会走）
+    if (!node._odPxResizeHooked) {
+        node._odPxResizeHooked = true;
+        const prevResize = node.onResize;
+        node.onResize = function () {
+            const r = prevResize?.apply(this, arguments);
+            try { applyPxRootH(); } catch (_) {}
+            return r;
+        };
     }
 
     function setPanelHeight(h) {
