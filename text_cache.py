@@ -412,8 +412,10 @@ class TextCacheWithHistory(io.ComfyNode):
         # 关键：必须带 ui 返回，否则后端 len(output_ui)>0 不成立 → 不广播 executed
         # 事件 → 前端历史面板永远收不到刷新数据。ui 的值必须是列表（后端会按可迭代展开）。
         hist_list = _preview(texts)
-        return io.NodeOutput(
-            out_text,
-            hist_list,
-            ui={"text": [out_text], "history_list": [hist_list]},
-        )
+        ui = {"text": [out_text], "history_list": [hist_list]}
+        if used_history:
+            # 用过即置顶会让「编号→文本」漂移（index=4 的那条已到 0 号位）。
+            # 回传 0 让前端把 history_index 控件同步归零，下一轮仍指向同一条文本。
+            # 上游/自动②/回填路径不参与置顶，不带该键（前端因此不改控件）。
+            ui["history_index"] = [0]
+        return io.NodeOutput(out_text, hist_list, ui=ui)

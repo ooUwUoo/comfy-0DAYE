@@ -460,7 +460,24 @@ app.api?.addEventListener?.("executed", (e) => {
   const raw = d.output?.history_list;
   const s = Array.isArray(raw) ? raw[0] : raw;
   if (typeof s === "string") updatePanel(node, parseList(s));
+  // 「用过即置顶」后编号会漂移（原 index=4 那条已到 0 号位）：后端仅在本次主体取自历史
+  // （自动回退 / 显式历史模式）时回传 history_index=[0]，这里把控件同步归零，
+  // 使下一轮仍指向同一条文本。上游/回填路径不带该键，控件保持用户原值。
+  const hi = d.output?.history_index;
+  const hiVal = Array.isArray(hi) ? hi[0] : hi;
+  if (typeof hiVal === "number") syncHistoryIndex(node, hiVal);
 });
+
+// 把 history_index 控件同步为指定值（仅在值不同时写，避免无谓重绘）
+function syncHistoryIndex(node, val) {
+  const w = node.widgets?.find((x) => x.name === "history_index");
+  if (!w || Number(w.value) === val) return;
+  w.value = val;
+  if (typeof w.callback === "function") {
+    try { w.callback(val); } catch (_) {}
+  }
+  try { node.setDirtyCanvas(true, true); } catch (_) {}
+}
 
 // —— V1 config 的 advanced 折叠标记兜底（实测踩坑，勿删）——
 // 后端 text_cache.py 已给 4 个控件声明 advanced=True（/object_info 里也确实携带），

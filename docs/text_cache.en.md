@@ -26,7 +26,7 @@ Node that buffers the text output of upstream LLM nodes (prompt expansion / tran
 | `prefix` | Manual trigger-word prefix (multiline widget; separate multiple words with commas/Chinese commas/newlines; the small dot in front of the widget can also be dragged to convert it into an input port — the widget then collapses and a visible, disconnectable port remains). Always prepended to the **start** of the final output regardless of mode; edit freely at any time; only applied when `prefix_switch` is on |
 | `override_text` | Manual override text (multiline widget; the small dot in front of the widget can also be dragged to convert it into an input port). Highest priority in `自动` mode; output & recorded. Clear it to return to live passthrough (the `清空下框` button in the panel header clears it in one click) |
 | `history_key` | `-1` = auto (each node instance gets its own isolated history via its instance id). Set the same number on multiple nodes to share one history |
-| `history_index` | Which history entry to output: `0` = latest, up to `49` |
+| `history_index` | Which history entry to output: `0` = latest, up to `49`. Because used entries are auto-promoted to the top, this widget is reset to `0` after such a run (pointing at the entry just used), so the next run won't pick a different text after indices shift |
 
 Outputs: `text` (result), `history_list` (numbered history with full text, `⏎` = newline placeholder).
 
