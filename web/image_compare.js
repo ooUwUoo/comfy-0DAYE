@@ -10,7 +10,9 @@
 //      root 内联样式不得钉死 flex:none/像素高（applyRootH 只做引擎差异的最小处理）；
 //   ③ 本 widget 的 computeSize 反向 getter 仅 Vue 下存在（供 node.computeSize() 累加行高，
 //      值为最小总高 TOTAL_H），旧版下不存在（走 computeLayoutSize 分支）——只碰自有 widget；
-//   ④ 模式/分割线位置/混合度是会话级状态（serialize:false 不入工作流 JSON）。
+//   ④ 模式/分割线位置/混合度是会话级状态（serialize:false 不入工作流 JSON）；
+//      但 A/B 文件引用例外——写进 node.properties[odCmpImages] 随工作流序列化，
+//      configure/onAdded 里探活后恢复（见 persistImages / restoreImages，切换标签页不丢图）。
 import { app } from "../../../scripts/app.js";
 import { isVueNodes } from "./od_engine.js";
 
@@ -22,12 +24,21 @@ const PAD_V = 8; // 上下留白
 const TOTAL_H = BAR_H + STAGE_H + INFO_H + PAD_V; // DOM widget 总高
 const DEFAULT_W = 340; // 新建节点默认宽
 const STYLE_ID = "0daye-cmp-style";
+const EMPTY_TEXT = "执行后显示对比图像";
+// 图像引用持久化键（写 node.properties → 随工作流 JSON 序列化，切标签页/重载后可恢复）
+const PROP_KEY = "odCmpImages";
 
 function ensureStyle() {
   if (document.getElementById(STYLE_ID)) return;
   const el = document.createElement("style");
   el.id = STYLE_ID;
   el.textContent = `
+    /* Vue(Nodes 2.0)：节点每行 widget 是 subgrid[min-content | minmax(80px,min-content) | minmax(125px,1fr)]，
+       DOM widget 的包装 div.dom-widget 默认只落在第一子列 → 面板宽度 = 内容 min-content
+       （信息行 nowrap 时≈285px），第三列 1fr 留空 =「预览压到左边一半」。
+       用 :has() 让"装着本面板的包装 div"跨满两个子列：声明式，Vue 重建包装 div 时
+       选择器自动重新匹配，不依赖任何 JS 轮询/观察器（JS 仅在浏览器不支持 :has 时兜底）。 */
+    div.dom-widget:has(> .od-cmp){grid-column:1 / -1;min-width:0;}
     .od-cmp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;color:#cfcfd6;}
     .od-cmp-bar{flex:none;display:flex;align-items:center;gap:4px;height:${BAR_H}px;}
@@ -153,9 +164,11 @@ function renderInfo(p) {
     return;
   }
   const dim = (it) => (it ? `${it.orig_width}×${it.orig_height}` : "—");
-  const a = st.swapped ? st.images.b : st.images.a;
-  const b = st.swapped ? st.images.a : st.images.b;
-  p.info.textContent = `A: ${dim(a)}${b ? `   B: ${dim(b)}${st.swapped ? "（已交换）" : ""}` : ""}`;
+  // 信息行同样按端口身份（A=image_a / B=image_b），交换只追加「已交换」提示，
+  // 避免出现「屏幕左边是 B 却标成 A 的尺寸」
+  const a = st.images.a;
+  const b = st.images.b;
+  p.info.textContent = `A: ${dim(a)}${b ? `   B: ${dim(b)}${st.swapped ? "（已交换显示）" : ""}` : ""}`;
 }
 
 function flashInfo(p, msg) {
@@ -177,9 +190,92 @@ function applySources(p) {
 function setImages(node, aItem, bItem) {
   const p = node._odCmp;
   if (!p) return;
+  p._restoreDone = false; // 新结果到了：允许后续 configure 再走恢复
   p.state.images = { a: aItem || null, b: bItem || null };
+  p.empty.textContent = EMPTY_TEXT;
   applySources(p);
   render(p);
+  persistImages(node); // 引用落 node.properties，切标签页重载后 configure 才能找回
+}
+
+// —— 图像引用持久化 / 加载后恢复（切工作流标签页丢图的根因修复，2026-11-17）——
+// 背景：预览 PNG 落在 ComfyUI temp 目录（重启才清理），但 DOM widget 是 serialize:false、
+//   引用只存在 p.state（纯内存）→ 切标签页时前端 loadGraphData 重建节点，引用即丢失，
+//   configure 里过去静默不填 → 面板空白。修法：引用写进 node.properties（随 JSON 序列化），
+//   加载后先探活（temp 文件可能已被清理），活着就原样恢复，死了显示过期提示而不是空面板。
+function slimItem(it) {
+  if (!it || !it.filename) return null;
+  return {
+    filename: it.filename,
+    subfolder: it.subfolder || "",
+    type: it.type || "temp",
+    orig_width: it.orig_width,
+    orig_height: it.orig_height,
+    full: it.full ? slimItem(it.full) || undefined : undefined,
+  };
+}
+
+function persistImages(node) {
+  const st = node._odCmp?.state;
+  if (!st) return;
+  const payload = { a: slimItem(st.images?.a), b: slimItem(st.images?.b) };
+  if (!node.properties) node.properties = {};
+  if (!payload.a && !payload.b) delete node.properties[PROP_KEY];
+  else node.properties[PROP_KEY] = payload;
+}
+
+function preloadItem(item) {
+  return new Promise((res) => {
+    const img = new Image();
+    img.onload = () => res(true);
+    img.onerror = () => res(false);
+    img.src = viewURL(item);
+  });
+}
+
+// 官方 nodeOutputs：前端 executed 监听对所有节点（含本节点）都执行 setNodeOutputsByExecutionId，
+// 输出按「工作流一份」快照（appModeStore.changeTracker.store() 里 nodeOutputs = snapshotOutputs()），
+// 切标签页回来由 changeTracker 还原 → 官方预览节点就是这样撑住的。
+// 本节点过去只在 executed 时读一次 output，从不回读这份快照，所以吃不到这个机制。
+function outputImages(node) {
+  // 键是节点 locator id；根图节点即 String(node.id)（子图节点走 properties 兜底）
+  const outs = app.nodeOutputs?.[node.id] ?? app.nodeOutputs?.[String(node.id)];
+  if (!outs) return null;
+  const a = outs.a_images?.[0] || null;
+  const b = outs.b_images?.[0] || null;
+  return a || b ? { a, b } : null;
+}
+
+async function restoreImages(node) {
+  const p = node._odCmp;
+  if (!p || p._restoreDone) return;
+  if (p.state.images?.a) {
+    p._restoreDone = true; // 已由 executed 填上，不覆盖
+    return;
+  }
+  const saved = outputImages(node) || node.properties?.[PROP_KEY];
+  if (!saved || (!saved.a && !saved.b)) return; // 数据可能还没还原（见 scheduleRestore 的重试）
+  const [okA, okB] = await Promise.all([
+    saved.a ? preloadItem(saved.a) : Promise.resolve(true),
+    saved.b ? preloadItem(saved.b) : Promise.resolve(true),
+  ]);
+  p._restoreDone = true;
+  if (!okA || !okB) {
+    p.empty.textContent = "预览已过期（temp 文件已被清理），请重新执行";
+    p.info.textContent = EMPTY_TEXT;
+    return;
+  }
+  if (p.state.images?.a) return; // 探活期间 executed 抢先填了图
+  p.state.images = { a: saved.a || null, b: saved.b || null };
+  p.empty.textContent = EMPTY_TEXT;
+  applySources(p);
+  render(p);
+}
+
+// 官方快照在 loadGraphData 之后才写回（afterLoadNewGraph → restorePreviewsForWorkflow），
+// 首帧读不到 → 按 0/400/1200ms 重试三次；成功或确认文件失效即 _restoreDone 停手
+function scheduleRestore(node) {
+  [0, 400, 1200].forEach((d) => setTimeout(() => restoreImages(node), d));
 }
 
 // —— 交互绑定 ——
@@ -238,11 +334,75 @@ function bindEvents(node, p) {
 }
 
 // —— Vue / 旧版双形态：root 样式 + 布局回调（见文件头约定②③）——
+// Vue 下额外要修宽度：节点 widget 行是 subgrid
+//   grid-cols-[min-content_minmax(80px,min-content)_minmax(125px,1fr)]，
+// 内容容器 nD 是 `col-span-2 grid grid-cols-subgrid`，DOM widget 的 div.dom-widget 默认被自动
+// 放进第一子列（min-content）→ 面板宽度 = 内容 min-content（信息行 nowrap 时≈285px），
+// 右侧 1fr 空着，表现为「预览压到左边一半」。显式跨满两个子列即恢复整宽。
+//
+// Vue 还会为可见性/行重建重新创建包装 div.dom-widget（我们的 root 被 appendChild 搬过去），
+// 内联的 grid-column 写在旧 div 上就丢了 → 表现为「起初全宽，后来又变窄」。
+// 2026-11-17 实测：**双击节点（折叠→展开）会连 [data-testid="node-widgets"] 整块一起重建**，
+// 所以 MutationObserver 绑在那个容器上会被"连锅端"（观察器活着，但盯的是已脱离文档的旧 DOM，
+// 从此再也不触发）——这就是「双击后变一半宽、切标签页又正常」的根因。
+// 正解：不依赖任何可能被重建的节点做宿主，用轻量定时器做守卫（每 150ms 查一次父元素上的
+// grid-column 是否还在；值相同就只读不写，开销可忽略）。onRemoved 时停止。
+function fitVueGridSpan(p) {
+  if (!isVueNodes()) return;
+  const cell = p.root?.parentElement; // Vue 侧的网格项 div.dom-widget（可能被替换成新 div）
+  if (!cell) return;
+  // ① 跨满该行两个子列：否则面板宽度只能 = 内容 min-content（信息行 nowrap 时≈285px）。
+  //    :has() 可用时由 CSS 声明式兜住（重建包装 div 会自动重新匹配），这里不必再写内联。
+  if (!hasSpanCss()) {
+    if (cell.style.gridColumn !== "1 / -1") cell.style.gridColumn = "1 / -1";
+    if (cell.style.minWidth !== "0px") cell.style.minWidth = "0px";
+  }
+  // ② root 自身也钉住 100%，防包装层被前端改写尺寸后我们跟着缩
+  if (p.root.style.width !== "100%") p.root.style.width = "100%";
+  if (p.root.style.minWidth !== "0px") p.root.style.minWidth = "0px";
+}
+
+// 浏览器是否支持 :has()——支持则跨列交给 CSS（声明式、零轮询、重建即重新匹配）
+let _hasCss = null;
+function hasSpanCss() {
+  if (_hasCss === null) {
+    try {
+      _hasCss = !!(window.CSS && CSS.supports && CSS.supports("selector(div:has(> .x))"));
+    } catch (_) {
+      _hasCss = false;
+    }
+  }
+  return _hasCss;
+}
+
+function watchVueSpan(p) {
+  if (!isVueNodes() || p._spanTimer || hasSpanCss()) return; // CSS 兜住了，无需轮询
+  const tick = () => {
+    try {
+      if (!document.hidden) fitVueGridSpan(p);
+    } catch (_) {}
+    p._spanTimer = setTimeout(tick, 150);
+  };
+  tick();
+}
+
+function unwatchVueSpan(p) {
+  try {
+    clearTimeout(p?._spanTimer);
+    p?._spanObs?.disconnect();
+  } catch (_) {}
+  if (p) {
+    p._spanTimer = null;
+    p._spanObs = null;
+  }
+}
+
 function applyRootH(p) {
   // 弹性面板：旧版 root height:100% 由前端定高的 wrapper 撑满；
   // Vue 侧清掉内联残留，让包装层 *:flex-1 + grid auto 行自然拉伸（不能 flex:none 钉死）
   p.root.style.flex = "";
   p.root.style.height = isVueNodes() ? "" : "100%";
+  fitVueGridSpan(p);
 }
 
 function attachCompare(node) {
@@ -278,6 +438,11 @@ function attachCompare(node) {
     set() {},
   });
   applyRootH(p);
+  // 首帧 element 还没挂进 Vue 网格（parentElement 为空）→ 延迟补一次跨列；
+  // 面板可见性切换会让 Vue 重新 appendChild，再补一次兜住
+  setTimeout(() => fitVueGridSpan(p), 0);
+  setTimeout(() => fitVueGridSpan(p), 300);
+  watchVueSpan(p);
   bindEvents(node, p);
   render(p);
 }
@@ -372,8 +537,11 @@ function openContextMenu(node, ev) {
   ev.stopPropagation();
   closeContextMenu();
 
-  const a = st.swapped ? st.images.b : st.images.a;
-  const b = st.swapped ? st.images.a : st.images.b;
+  // 菜单取图按「输入端口身份」：A 恒指 image_a、B 恒指 image_b，不跟随 A⇄B 交换
+  // （交换只是屏幕叠放顺序；跟着交换会让「保存 A」拿到 B 端口文件，且文件名仍是
+  //   0DAYE_Compare_B_*，落盘后与输入口对不上——2026-11-17 用户实测反馈）
+  const a = st.images.a;
+  const b = st.images.b;
   const menu = document.createElement("div");
   menu.className = "od-cmp-ctx";
   const addItem = (label, fn) => {
@@ -447,7 +615,8 @@ app.registerExtension({
       return r;
     };
 
-    // configure（加载工作流）：不自动填图（temp 预览文件可能已清），等下次执行刷新
+    // configure（加载工作流 / 切回标签页）：properties 里存了上次执行的文件引用 → 探活后恢复；
+    // temp 文件已被清理时显示「预览已过期」，不退化成空面板（2026-11-17 修复切标签页丢图）
     const origConfigure = nodeType.prototype.configure;
     nodeType.prototype.configure = function () {
       this._odConfigured = true;
@@ -456,12 +625,14 @@ app.registerExtension({
         if (this._odCmp) {
           applyRootH(this._odCmp);
           render(this._odCmp);
+          scheduleRestore(this);
         }
       } catch (_) {}
       return rc;
     };
 
     // onAdded：graph.add 分配真实 id 后触发；重刷双形态（兼兜引擎现场切换的节点重建）
+    // 复制/粘贴节点走 onAdded 而非 configure，恢复探测也挂这里（_restoreProbed 幂等，重复调用无害）
     const origOnAdded = nodeType.prototype.onAdded;
     nodeType.prototype.onAdded = function () {
       const ra = origOnAdded?.apply(this, arguments);
@@ -469,9 +640,19 @@ app.registerExtension({
         if (this._odCmp) {
           applyRootH(this._odCmp);
           render(this._odCmp);
+          scheduleRestore(this);
         }
       } catch (_) {}
       return ra;
+    };
+
+    // 节点被移除：断开跨列观察器，避免观察器泄漏（重建/撤销节点时触发）
+    const origOnRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      try {
+        if (this._odCmp) unwatchVueSpan(this._odCmp);
+      } catch (_) {}
+      return origOnRemoved?.apply(this, arguments);
     };
 
     // 右键菜单（节点级官方 API，非画布猴子补丁；在预览图上右键同样命中本节点菜单）：
@@ -480,8 +661,9 @@ app.registerExtension({
       const st = this._odCmp?.state;
       if (!st?.images) return;
       const items = [];
-      const a = st.swapped ? st.images.b : st.images.a;
-      const b = st.swapped ? st.images.a : st.images.b;
+      // 同上：按端口身份取图（A=image_a / B=image_b），不跟随 A⇄B 交换
+      const a = st.images.a;
+      const b = st.images.b;
       if (a) {
         items.push(
           { content: "打开 A 图像", callback: () => openImage(a) },
