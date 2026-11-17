@@ -119,7 +119,12 @@ function ensurePrefixStyle() {
     const el = document.createElement("style");
     el.id = PREFIX_STYLE_ID;
     el.textContent = `
-    .od-px{width:calc(100% - 20px);margin:0 10px;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
+    /* Vue(Nodes 2.0)：节点每行 widget 是 subgrid[min-content | minmax(80px,min-content) | minmax(125px,1fr)]，
+   DOM widget 的包装 div.dom-widget 默认只落第一子列 → 宽度 = 内容 min-content，节点拉宽它不动
+   （症状：其它 widget 都变宽了，只有本面板卡在原宽度）。:has() 声明式跨满两列，
+   Vue 重建包装 div 时选择器自动重新匹配，无需 JS 轮询。 */
+div.dom-widget:has(> .od-px){grid-column:1 / -1;min-width:0;}
+.od-px{width:calc(100% - 20px);margin:0 10px;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;border-top:1px solid #33333c;background:#16161b;overflow:hidden;}
     .od-px-head{flex:none;display:flex;align-items:center;gap:6px;height:20px;min-width:0;}
     .od-px-title{flex:none;min-width:0;font-size:11px;color:#9aa0a8;overflow:hidden;
@@ -906,28 +911,55 @@ function attachPrefixHelper(node) {
     }
 
     function applyPxRootH() {
-        // 宽度唯一来源仍是 CSS 的 calc(100% - 20px) + margin:0 10px；
-        // 仅当 node.size[0] 有效时用内联像素宽覆盖（总宽 = 10 + (nodeW-20) + 10 = 节点宽）。
-        // 尺寸无效（新建瞬间的 [0,0]、被引擎临时置 0 等）一律清回内联宽 → 回落百分比，
-        // 绝不写入 max(1, 负数) 这类钉死值（那会把面板压成 1px 宽、内容被 overflow 裁没）。
-        const nw = Number(Array.isArray(node.size) ? node.size[0] : 0) || 0;
-        const w = nw >= 80 ? Math.round(nw - 20) : 0;
-        if (w > 0) {
-            s.root.style.width = `${w}px`;
-            s.root.style.minWidth = `${w}px`;
-            s.root.style.maxWidth = `${w}px`;
-        } else {
+        // 宽度：root 自身**不写内联像素宽**，交给 CSS 的 `calc(100% - 20px) + margin:0 10px`
+        // 相对包装层算（= 节点宽内缩 10px）。
+        //
+        // 【2026-11-17 用户实测：包装层宽度可能为空】百分比要让 calc() 有值，前提是包装层
+        // 有确定的 width。实测「点开节点属性面板 / 点选节点」这条路径下前端那一帧没把
+        // width 写进包装层 → `calc(100% - 20px)` 无基准，退化成按内容撑开（.od-px 比节点宽
+        // 约 40px，头部「展开」按钮顶到节点框外，overflow:hidden 裁不到自己）。
+        // 故 LiteGraph 分支主动把包装层 width 钉成节点宽（前端每帧写同名同值，不会打架），
+        // 并挂一个 style 观察器：前端如果把它清掉/改小，我们下一次立刻补回。
+        if (isVueNodes()) {
             s.root.style.width = "";
             s.root.style.minWidth = "";
             s.root.style.maxWidth = "";
-        }
-        if (isVueNodes()) {
             s.root.style.flex = "none";
             s.root.style.height = `${s.h}px`;
         } else {
+            const nw = Math.round(Number(Array.isArray(node.size) ? node.size[0] : 0)) || 0;
+            const cell = s.root.parentElement;   // 包装层 div.dom-widget
+            if (cell && nw >= 80) {
+                const want = `${nw}px`;
+                if (cell.style.width !== want) cell.style.width = want;
+            }
+            s.root.style.width = "";
+            s.root.style.minWidth = "";
+            s.root.style.maxWidth = "";
             s.root.style.flex = "";
             s.root.style.height = "";
         }
+        watchPxWrapper();
+    }
+
+    // 包装层 style 被前端改写（清空/改小/重建）时立刻补回宽度；只写不同值，不会自激循环。
+    // 前端每帧可能重复写同一串 style → 回调用 rAF 合并，避免每帧多次重入。
+    function watchPxWrapper() {
+        if (isVueNodes() || s._wrapObs) return;
+        const cell = s.root.parentElement;
+        if (!cell) return;
+        try {
+            s._wrapObs = new MutationObserver(() => {
+                if (s._wrapRaf) return;
+                s._wrapRaf = requestAnimationFrame(() => {
+                    s._wrapRaf = 0;
+                    try {
+                        applyPxRootH();
+                    } catch (_) {}
+                });
+            });
+            s._wrapObs.observe(cell, { attributes: true, attributeFilter: ["style"] });
+        } catch (_) {}
     }
 
     // 节点被拖右下角缩放时重钉宽度（不是一次性路径：每次尺寸变化都会走）
@@ -1024,11 +1056,25 @@ function attachPrefixHelper(node) {
     const widget = node.addDOMWidget("0daye_prefixhelper", "prefixhelper", root, {
         serialize: false,
         hideOnZoom: false,
+        // 属性面板里不列这块空白条目（前端原生选项：setWidgetHiddenInPanel → surfaces.panel='never'，
+        // 只关 panel 面，画布照常可见；注意别用 options.hidden，那是三面全关）。
+        hideInPanel: true,
         getMinHeight: () => s.h,
         // margin:0 是必需的：旧引擎元素高 = computedHeight - margin*2（默认 margin=10 会白吃 20px，
         // 折叠态只剩 36px → 两个下拉整行看不见）。左右留白由 .od-px 的 margin:0 10px 承担。
         margin: 0,
     });
+    // 属性面板（右侧 NodeProperties）里不要出现这块 DOM 面板。
+    // 机制（前端 bundle treeUtil 实挖）：widget 可见性 = `_visibility.surfaces.{canvas,vueNode,panel}`，
+    //   取值 `shown | advanced | never`，由 `isTierVisible` 判定；而 `options.hidden` 走
+    //   `suppression.byExtension` → **三个面全隐藏**（画布上也没了），不能用。
+    //   故只把 `panel` 面单独设成 `never`：画布照常渲染，属性面板不再列这条空白项。
+    try {
+        const vis = widget._visibility || (widget._visibility = {});
+        vis.surfaces = vis.surfaces || {};
+        if (vis.surfaces.panel !== "never") vis.surfaces.panel = "never";
+        vis.suppression = vis.suppression || { byExtension: false, byConnection: false };
+    } catch (_) {}
     // 双引擎高度策略（同 history_panel.js，实测踩坑勿回退）：
     // LiteGraph：_arrangeWidgets/distributeSpace 按有 computeLayoutSize 的 widget 分配富余高度
     //   → 钉死 min=max=s.h（不参与分配），数值在这里被消费。
