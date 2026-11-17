@@ -1,5 +1,5 @@
 import { app } from "../../../scripts/app.js";
-import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch } from "./od_engine.js";
+import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPanelResync, uninstallPanelResync } from "./od_engine.js";
 
 // SaveImageMetadata（元数据存图）前端扩展 —— 纯显示层。
 // 节点多语言显示名由 ComfyUI 官方 i18n 机制（locales/<lang>/nodeDefs.json）接管，本文件不再处理标题。
@@ -928,12 +928,21 @@ function attachPrefixHelper(node) {
             s.root.style.height = `${s.h}px`;
         } else {
             const nw = Math.round(Number(Array.isArray(node.size) ? node.size[0] : 0)) || 0;
-            const cell = s.root.parentElement;   // 包装层 div.dom-widget
-            if (cell && nw >= 80) {
-                const want = `${nw}px`;
-                if (cell.style.width !== want) cell.style.width = want;
+            // 钉的是 **root 自己** 的宽度：前端每帧会覆盖包装层的 width（实测它用自家 node.width，
+            // 与 node.size[0] 不等，如 342 vs 310），抢不过就别抢；root 的内联样式前端从不碰。
+            // 值 = 节点宽 - 20：LiteGraph 下 `.od-px` 还有 margin:0 10px（两侧各 10），合计正好等于节点宽。
+            // 【更关键的一条】前端真正读的输入是 `widget.width`（公式 wrapperW = (widget.width ?? node.width) - margin*2，
+            // GraphView bundle 实锤）——它一旦有值就压过 node.width，且残留在 widget 上会是旧宽度。
+            // 喂成「节点宽」（本面板 margin:0 → 包装层宽 = 节点宽）。
+            try {
+                if (s.widget && s.widget.width !== nw) s.widget.width = nw;
+            } catch (_) {}
+            if (nw >= 80) {
+                const want = `${Math.max(60, nw - 20)}px`;
+                if (s.root.style.width !== want) s.root.style.width = want;
+            } else {
+                s.root.style.width = "";
             }
-            s.root.style.width = "";
             s.root.style.minWidth = "";
             s.root.style.maxWidth = "";
             s.root.style.flex = "";
@@ -1113,6 +1122,8 @@ function attachPrefixHelper(node) {
     hookPrefixWidget(node);
     renderToggle();
     applyPxRootH();
+    // 属性面板开关 / 双击节点（= 打开属性面板）/ 画布尺寸变化后，分三拍重算并重画
+    installPanelResync(node, () => applyPxRootH());
     refreshBar();
     refreshPrefixPanel(node);
     nudgeLayout(1);         // 新建：下一拍推一次旧引擎布局（此时 node.size 可能还是 [0,0]）

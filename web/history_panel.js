@@ -15,7 +15,7 @@
 //   isVueNodes()、禁止按挂载时锁存（computeLayoutSize 用动态 getter 双形态呈现，见 attachPanel③）。
 // text / override_text 均走新前端原生渲染：text 为纯连线端口（force_input，无文本框）。
 import { app } from "../../../scripts/app.js";
-import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch } from "./od_engine.js";
+import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPanelResync } from "./od_engine.js";
 
 const NODE_NAME = "TextCacheWithHistory";
 const PANEL_H = 170; // 默认面板高度（px）
@@ -97,6 +97,37 @@ function applyPanelRootH(p) {
 }
 
 // —— history_key=-1（自动）时写入当前节点实例编号 ——
+// 让前端永远读不到 stale 的 widget.width：前端公式 = (widget.width ?? node.width) - margin*2，
+// `widget.width` 有值就压过 node.width（实测残留 362 vs node 310）。装成只读 getter 现查 node.size[0]，
+// 谁 set 都无效 —— 不写任何 CSS，不会影响其它布局。
+function lockWidgetWidth(w) {
+  if (!w || w._odWidthLocked) return;
+  try {
+    Object.defineProperty(w, "width", {
+      configurable: true,
+      get() {
+        const nw = Math.round(Number(this.node?.size?.[0])) || 0; // size 是 Proxy(Float64Array)，不能用 Array.isArray
+        return nw;
+      },
+      set() {},
+    });
+    w._odWidthLocked = true;
+  } catch (_) {
+    console.warn("[0DAYE] lockWidgetWidth 失败:", _);
+  }
+}
+
+// 把 root 的宽度钉成「节点宽 - 20」像素（两侧各 10 由包装层 margin 提供）。
+// root 与包装层共享同一 transform，所以这里的 px 与画布单位同尺度；值有上界 = 节点宽，
+// 绝不会像「清空宽度交给 CSS」那样被上层容器（实测 isolate 1537px）撑满。
+function pinRootW(node, p) {
+  if (!p?.root || !node) return;
+  const nw = Math.round(Number(node.size?.[0])) || 0;
+  if (nw < 80) return;
+  const want = `${nw - 20}px`;
+  if (p.root.style.width !== want) p.root.style.width = want;
+}
+
 function autoAssignKey(node) {
   const kw = node.widgets?.find((w) => w.name === "history_key");
   if (kw && (kw.value === -1 || kw.value === "-1")) kw.value = node.id;
@@ -181,7 +212,12 @@ function attachResizeGrip(node, p) {
 }
 
 function attachPanel(node) {
-  if (node._odHp) return; // 已挂载过
+  if (node._odHp) {
+    // 已挂载过（重复调用/热重载）：补一次宽度锁定与像素宽，别直接返回
+    lockWidgetWidth(node._odHp.widget);
+    pinRootW(node, node._odHp);
+    return;
+  }
   const p = makePanel();
   node._odHp = p; // 状态与渲染共用同一对象（高度状态 p.h 必须与闭包引用一致）
   p.h = readStoredPanelH(node);
@@ -236,6 +272,39 @@ function attachPanel(node) {
   });
   applyPanelRootH(p);
   p.widget = widget;
+  // —— 修「面板比节点宽/窄」（2026-11-17 实测 #380：widgetW=362 vs nodeW=310）——
+  // 前端覆盖层每帧算 wrapperW = (widget.width ?? node.width) - margin*2；`widget.width` 有值就压过
+  // node.width，而它是**残留旧值**（节点被缩过，字段没跟着更新）→ 包装层永远按旧宽画。
+  // 这里只同步这个字段（不写任何 CSS，不会再出现面板被拉满画布那种副作用），
+  // 并在属性面板开关 / 选中变化 / 画布 resize 后重推一次。
+  const syncPanelWidth = () => {
+    const pp = node._odHp;
+    if (!pp?.widget) return;
+    const nw = Math.round(Number(node.size?.[0])) || 0;
+    if (nw >= 80 && pp.widget.width !== nw) pp.widget.width = nw;
+  };
+  // 更彻底：把 widget.width 变成只读 getter（现查 node.size[0]），前端每帧读到的都是当前宽。
+  // 兜底且决定性的一招：**直接写 root 的像素宽**（= 节点宽 - 20，两侧留白由包装层 margin 提供）。
+  // 前端每帧会重写包装层（实测 #354 nodeW=756 而包装层按 352 算 → 只占 1/3 宽），但 root 的内联
+  // 样式前端不碰；值有界，不会像清空宽度那样被父容器撑满（上次横贯画布就是这么来的）。
+  pinRootW(node, p);
+  lockWidgetWidth(widget);
+  syncPanelWidth();
+  const reflow = () => {
+    syncPanelWidth();
+    pinRootW(node, p);
+  };
+  installPanelResync(node, reflow);
+  // 拖节点缩放时也要同步（旧版前端不保证把 widget.width 更新到新尺寸）
+  if (!node._odHpWidthHook) {
+    node._odHpWidthHook = true;
+    const prevResize = node.onResize;
+    node.onResize = function () {
+      const r = prevResize?.apply(this, arguments);
+      try { reflow(); } catch (_) {}
+      return r;
+    };
+  }
   attachResizeGrip(node, p);
   p.clearTopBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();

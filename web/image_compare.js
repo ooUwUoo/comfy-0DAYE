@@ -14,7 +14,7 @@
 //      但 A/B 文件引用例外——写进 node.properties[odCmpImages] 随工作流序列化，
 //      configure/onAdded 里探活后恢复（见 persistImages / restoreImages，切换标签页不丢图）。
 import { app } from "../../../scripts/app.js";
-import { isVueNodes } from "./od_engine.js";
+import { isVueNodes, installPanelResync } from "./od_engine.js";
 
 const NODE_NAME = "0DAYE_ImageCompare";
 const BAR_H = 30; // 模式按钮行高（px）
@@ -405,9 +405,42 @@ function applyRootH(p) {
   fitVueGridSpan(p);
 }
 
+// 让前端永远读不到 stale 的 widget.width：前端公式 = (widget.width ?? node.width) - margin*2，
+// `widget.width` 有值就压过 node.width（实测残留旧值）。装成只读 getter 现查 node.size[0]，谁 set 都无效。
+// 只动这一个字段，不写任何 CSS。
+function lockWidgetWidth(w) {
+  if (!w || w._odWidthLocked) return;
+  try {
+    Object.defineProperty(w, "width", {
+      configurable: true,
+      get() {
+        const nw = Math.round(Number(this.node?.size?.[0])) || 0; // size 是 Proxy(Float64Array)，不能用 Array.isArray
+        return nw;
+      },
+      set() {},
+    });
+    w._odWidthLocked = true;
+  } catch (_) {
+    console.warn("[0DAYE] lockWidgetWidth 失败:", _);
+  }
+}
+
+// 把 root 的宽度钉成「节点宽 - 20」像素（两侧各 10 由包装层 margin 提供）。值有上界 = 节点宽，
+// 不会像「清空宽度交给 CSS」那样被上层容器撑满。
+function pinRootW(node, p) {
+  if (!p?.root || !node) return;
+  const nw = Math.round(Number(node.size?.[0])) || 0;
+  if (nw < 80) return;
+  const want = `${nw - 20}px`;
+  if (p.root.style.width !== want) p.root.style.width = want;
+}
+
 function attachCompare(node) {
   if (node._odCmp) {
     applyRootH(node._odCmp);
+    // 重复调用/热重载：补一次宽度锁定与像素宽，别直接返回
+    lockWidgetWidth(node._odCmp.widget);
+    pinRootW(node, node._odCmp);
     return;
   }
   const p = makeDom();
@@ -438,6 +471,38 @@ function attachCompare(node) {
     set() {},
   });
   applyRootH(p);
+  // —— 修「面板比节点宽/窄」（2026-11-17 实测）：前端覆盖层每帧算
+  // wrapperW = (widget.width ?? node.width) - margin*2；`widget.width` 有值就压过 node.width，
+  // 而它是**残留旧值**（节点被缩放过、字段没跟着更新）→ 包装层永远按旧宽画。
+  // 这里只同步这个字段（不写任何 CSS），并在属性面板开关/选中变化/画布 resize 后重推一次。
+  const syncPanelWidth = () => {
+    const pp = node._odCmp;
+    if (!pp?.widget) return;
+    const nw = Math.round(Number(node.size?.[0])) || 0;
+    if (nw >= 80 && pp.widget.width !== nw) pp.widget.width = nw;
+  };
+  // 兜底且决定性的一招：**直接写 root 的像素宽**（= 节点宽 - 20，两侧留白由包装层 margin 提供）。
+  // 前端每帧会重写包装层（实测 #354 nodeW=756 而包装层按 352 算 → 只占 1/3 宽），但 root 的内联
+  // 样式前端不碰；值有界，不会像清空宽度那样被父容器撑满（上次横贯画布就是这么来的）。
+  // root 与包装层共享同一 transform，故「单位」与「px」同尺度，渲染宽 = (nw-20)*scale 与节点一致。
+  pinRootW(node, p);
+  lockWidgetWidth(widget);
+  syncPanelWidth();
+  const reflow = () => {
+    syncPanelWidth();
+    pinRootW(node, p);
+  };
+  installPanelResync(node, reflow);
+  // 拖节点缩放时也要同步（旧版前端不保证把 widget.width 更新到新尺寸）
+  if (!node._odCmpWidthHook) {
+    node._odCmpWidthHook = true;
+    const prevResize = node.onResize;
+    node.onResize = function () {
+      const r = prevResize?.apply(this, arguments);
+      try { reflow(); } catch (_) {}
+      return r;
+    };
+  }
   // 首帧 element 还没挂进 Vue 网格（parentElement 为空）→ 延迟补一次跨列；
   // 面板可见性切换会让 Vue 重新 appendChild，再补一次兜住
   setTimeout(() => fitVueGridSpan(p), 0);

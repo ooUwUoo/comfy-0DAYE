@@ -16,6 +16,70 @@ export function isVueNodes() {
     }
 }
 
+// —— DOM 面板布局重算（2026-11-17 实测：点开右侧属性面板后面板尺寸/位置跑偏）——
+// 现象：保存图像元数据 / 图像对比 / 文本缓存 三个节点的 DOM 面板，在「点选节点 → 打开属性面板」
+// 或「双击节点」（bundle 实锤：双击 = processNodeDblClicked → onShowNodePanel = 打开属性面板）之后
+// 尺寸/位置不对，而「拖一下 / 切标签页」又能自己恢复 —— 说明尺寸数学没错，错的是**覆盖层重算的时机**：
+// 面板开关会改变画布视口尺寸与选中态，覆盖层那一帧还没拿到新布局，DOM 面板就按旧值画了。
+// 修法不跟宽度较劲：在「选中态变化 / 画布尺寸变化」之后分几拍强制重算 + 重画，
+// 让覆盖层拿到当前 scale/offset；注册方传进来的 apply 只负责重刷自己的 root 样式。
+const _resyncEntries = new Map(); // node -> apply()
+let _resyncInstalled = false;
+let _resyncTimer = 0;
+
+function _resyncAll() {
+    if (_resyncTimer) return; // 50ms 合并，避免属性面板动画期间反复排队
+    _resyncTimer = setTimeout(() => {
+        _resyncTimer = 0;
+        for (const [node, apply] of _resyncEntries) {
+            if (!node || node._odRemoved) continue;
+            // 分三拍：0 立刻、120 面板动画中、400 动画结束（覆盖瞬时与最终两态）
+            for (const d of [0, 120, 400]) {
+                setTimeout(() => {
+                    try {
+                        apply();
+                        node.graph?.setDirtyCanvas?.(true, true);
+                    } catch (_) {}
+                }, d);
+            }
+        }
+    }, 50);
+}
+
+// node：面板宿主节点；apply：无参回调（重刷 root 样式 + 需要的话 arrange）
+export function installPanelResync(node, apply) {
+    if (!node || typeof apply !== "function") return;
+    _resyncEntries.set(node, apply);
+    if (_resyncInstalled) return;
+    _resyncInstalled = true;
+    try {
+        const c = app.canvas;
+        const origSel = c?.onSelectionChange;
+        c.onSelectionChange = function () {
+            const r = origSel?.apply(this, arguments);
+            _resyncAll();
+            return r;
+        };
+        const origResize = c?.onResize;
+        c.onResize = function () {
+            const r = origResize?.apply(this, arguments);
+            _resyncAll();
+            return r;
+        };
+    } catch (_) {}
+    // 兜底：属性面板的挂载/卸载会改变画布容器尺寸（视口变窄），用 ResizeObserver 捕获
+    try {
+        const target = app.canvas?.canvas?.parentElement ?? document.body;
+        new ResizeObserver(() => _resyncAll()).observe(target);
+    } catch (_) {}
+}
+
+export function uninstallPanelResync(node) {
+    try {
+        _resyncEntries.delete(node);
+    } catch (_) {}
+}
+
 // —— 折叠态高度自适应（仅 Nodes 2.0）——
 // 背景（2026-10-17 实测）：advanced 折叠只是渲染层过滤（不渲染该行），节点 size 不会自动收缩——
 // 创建时 size 按全展开控件数计算，折叠后富余高度全被 auto 行均分吃掉 → 节点中部大片空白。
