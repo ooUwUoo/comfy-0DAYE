@@ -59,7 +59,10 @@ function ensureStyle() {
   const el = document.createElement("style");
   el.id = STYLE_ID;
   el.textContent = `
-    .od-icp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
+    /* Vue(Nodes 2.0)：DOM widget 的包装 div.dom-widget 默认落 subgrid 第一子列(min-content)，
+   宽度只由内容决定、节点拉宽时不跟随。:has() 声明式跨满两列，重建包装 div 自动重新匹配。 */
+div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
+.od-icp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;color:#cfcfd6;
       overflow:hidden;min-width:0;}
     /* 旧版界面拖小节点时空间不足：放开大图区最小高，内容裁剪在节点框内（防穿插到框外） */

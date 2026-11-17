@@ -31,7 +31,10 @@ function ensureStyle() {
   const el = document.createElement("style");
   el.id = STYLE_ID;
   el.textContent = `
-    .od-hp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;
+    /* Vue(Nodes 2.0)：DOM widget 的包装 div.dom-widget 默认落 subgrid 第一子列(min-content)，
+   宽度只由内容决定、节点拉宽时不跟随。:has() 声明式跨满两列，重建包装 div 自动重新匹配。 */
+div.dom-widget:has(> .od-hp){grid-column:1 / -1;min-width:0;}
+.od-hp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;
       background:#16161b;color:#cfcfd6;font-family:Consolas,'Microsoft YaHei',monospace;
       font-size:12px;line-height:1.5;padding:4px 6px;border-top:1px solid #33333c;}
     .od-hp-header{color:#8a8f98;font-size:11px;margin-bottom:3px;flex:none;
