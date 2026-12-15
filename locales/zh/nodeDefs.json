@@ -16,5 +16,8 @@
   },
   "0DAYE_ImageCachePreview": {
     "display_name": "图像缓存预览"
+  },
+  "0DAYE_ImageCacheSave": {
+    "display_name": "图像缓存预览 + 保存"
   }
 }

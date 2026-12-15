@@ -1,3 +1,4 @@
+import asyncio
 import math
 import os
 import re
@@ -27,11 +28,14 @@ from .image_scaling import ImageScaling
 from .image_cache_preview import (
     ImageCachePreview,
     clear_drawer as _image_cache_clear_drawer,
+    cleanup_unreferenced as _image_cache_cleanup_unreferenced,
+    count_unreferenced as _image_cache_count_unreferenced,
     drawer_items as _image_cache_drawer_items,
     full_to_jpg as _image_cache_full_to_jpg,
     group_file as _image_cache_group_file,
     reveal_group as _image_cache_reveal_group,
 )
+from .image_cache_save import ImageCacheSave, save_cached_gid as _image_cache_save_gid
 
 
 # 支持 reference_latents（in-context 参考图）编辑机制的模型类名 → 该模型所需的 reference_latents_method。
@@ -526,7 +530,7 @@ WEB_DIRECTORY = "./web"
 
 class SplitInpaintExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [SplitInpaint, TextCacheWithHistory, SaveImageMetadata, ImageCompare, ImageScaling, ImageCachePreview]
+        return [SplitInpaint, TextCacheWithHistory, SaveImageMetadata, ImageCompare, ImageScaling, ImageCachePreview, ImageCacheSave]
 
 
 async def comfy_entrypoint() -> SplitInpaintExtension:
@@ -649,6 +653,50 @@ async def _image_cache_reveal_route(request):
     return web.json_response({"ok": True})
 
 
+# 图像缓存预览 + 保存：一键把某张缓存图按节点当前保存配置写进 output。
+# 请求体 = {id, prefix, save_png, extra_format, quality, mode, embed_*, sanitize, 兜底 ID…}；
+# 只接受配置字段（不接受任何路径），输出位置由 prefix 经核心 get_save_image_path 决定。
+# 落盘是 CPU/IO 重活：丢线程池执行，避免阻塞 aiohttp 事件循环。
+@PromptServer.instance.routes.post("/comfy_0DAYE/image_cache/save")
+async def _image_cache_save_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    try:
+        result = await asyncio.to_thread(
+            _image_cache_save_gid, str(data.get("id", "")), data
+        )
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    if not result.get("ok"):
+        err = result.get("error")
+        status = 400 if err in ("invalid_gid", "invalid_prefix", "no_format") else (
+            409 if err == "full_missing" else 500)
+        return web.json_response(result, status=status)
+    return web.json_response(result)
+
+
+# 图像缓存预览 + 保存：清理未引用缓存。dry=true 只返回预计数量（面板确认弹窗），
+# dry=false 执行删除；只删「不被任何抽屉引用且原图已保存/已失效」的组，绝不碰 output。
+@PromptServer.instance.routes.post("/comfy_0DAYE/image_cache/cleanup")
+async def _image_cache_cleanup_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    dry = bool((data or {}).get("dry", True))
+    try:
+        if dry:
+            count = await asyncio.to_thread(_image_cache_count_unreferenced)
+        else:
+            count = await asyncio.to_thread(_image_cache_cleanup_unreferenced)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response({"ok": True, "dry": dry, "count": count})
+
+
 # 元数据存图「前缀助手」状态：filename_prefix 历史与自定义模板，持久化在 user/0DAYE/
 @PromptServer.instance.routes.get("/comfy_0DAYE/save_image/prefix_state")
 async def _sim_prefix_state_get(request):
@@ -672,6 +720,7 @@ NODE_CLASS_MAPPINGS = {
     "0DAYE_ImageCompare": ImageCompare,
     "0DAYE_ImageScaling": ImageScaling,
     "0DAYE_ImageCachePreview": ImageCachePreview,
+    "0DAYE_ImageCacheSave": ImageCacheSave,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     # 英文基准（ComfyUI 官方 i18n 约定）；中文显示名由 locales/zh/nodeDefs.json 提供
@@ -681,4 +730,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "0DAYE_ImageCompare": "Image Compare",
     "0DAYE_ImageScaling": "Image Scaling",
     "0DAYE_ImageCachePreview": "Image Cache Preview",
+    "0DAYE_ImageCacheSave": "Image Cache Preview & Save",
 }

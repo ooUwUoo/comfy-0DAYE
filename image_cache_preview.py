@@ -8,14 +8,18 @@
   image 输出端口原样透传（原始分辨率），可插在采样器与保存节点之间的链路任意位置。
 
 两级容量（关键设计，勿改坏）：
-  ① 抽屉层（drawers）：每个 history_key 一份索引，最多 HISTORY_MAX(50) 条，只存 gid
-     与尺寸等轻量信息——多个节点/多个工作流各自独立，索引总和再大也只占几十 KB。
+  ① 抽屉层（drawers）：每个 history_key 一份索引，默认最多 DEFAULT_HISTORY_MAX(100) 条，只存 gid
+     与尺寸等轻量信息（节点高级参数 history_max 可调，范围 1–300）——多个节点/多个工作流
+     各自独立，索引总和再大也只占几十 KB。
   ② 文件池层（groups）：全部节点的图片文件统一放在 user/0DAYE/image_cache/，
-     全局硬顶 POOL_MAX(300) 组（每组 = 一张大图 + 一张小图），超出按 LRU 淘汰最旧的
+     全局硬顶 POOL_MAX（默认 600 组，可用环境变量 0DAYE_IMAGE_CACHE_POOL_MAX 覆盖，
+     下限 100；每组 = 一张大图 + 一张小图），超出按 LRU 淘汰最旧的
      并自动从所有抽屉索引里摘除该 gid。
-  两层解耦的意义：无论用户建多少个预览节点、存多少个工作流，磁盘占用都由 300 组
-  封顶，不会随节点数乘法膨胀（曾评估过「每节点各自 50 张」方案，20 工作流 × 5 节点
-  = 5000 张大图，不可接受）。
+  两层解耦的意义：无论用户建多少个预览节点、存多少个工作流，磁盘占用都由 POOL_MAX 组
+  封顶，不会随节点数乘法膨胀（曾评估过「每节点 N 张」方案：20 工作流 × 5 节点 = 5000 张大图，不可接受）。
+  截断口径（2026-12-16 用户确认）：只在写入（execute）时按节点 history_max 截断；
+  加载索引只做 MAX_HISTORY_MAX 硬顶兜底——history_max 是 workflow 里的 widget 值，
+  索引里只存 gid，加载期无从得知也不会去猜，避免无声丢历史。
 
   抽屉被清空/裁剪只影响索引，不删文件（文件是全局池共用资源，可能还被别的抽屉引用），
   文件只在池超限淘汰时删除。
@@ -105,8 +109,20 @@ try:
 except ImportError:  # pragma: no cover
     from shared_temp_store import save_shared_png, pixel_hash, write_png
 
-POOL_MAX = 300          # 全局图片池上限（组）；超出按 LRU 淘汰最旧
-HISTORY_MAX = 50        # 每个抽屉（节点）最多保留的条目数
+
+def _env_int(name, default, minimum):
+    """读环境变量里的正整数（非法/缺失回落 default，且不低于 minimum）。"""
+    try:
+        value = int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+# 全局图片池上限（组）；超出按 LRU 淘汰最旧。默认 600，可用环境变量覆盖（下限 100）
+POOL_MAX = _env_int("0DAYE_IMAGE_CACHE_POOL_MAX", 600, 100)
+DEFAULT_HISTORY_MAX = 100  # 每个抽屉（节点）默认保留的条目数（节点参数 history_max 可调）
+MAX_HISTORY_MAX = 300      # history_max 硬顶（也是参数 max；避免单节点配置比全局池还大）
 PREVIEW_MAX_SIDE = 1024  # 大图长边上限（节点内显示足够清晰，体积可控）
 THUMB_MAX_SIDE = 160     # 小图长边上限（前端缩略图显示 56px，兼顾高清屏）
 JPEG_QUALITY = 92
@@ -115,6 +131,10 @@ JPEG_QUALITY = 92
 USER_DATA_DIR = os.path.join(folder_paths.base_path, "user", "0DAYE")
 CACHE_DIR = os.path.join(USER_DATA_DIR, "image_cache")
 _INDEX_FILE = os.path.join(USER_DATA_DIR, "image_cache_history.json")
+# 已保存清单（output 落盘去重账）：px -> {"files": [相对 output 根的路径...], "t": 时间戳, "gid": gid}
+# 只记录「已经写进 output」的图，绝不记录缓存文件本身；与索引同目录、同锁、原子写。
+_SAVED_FILE = os.path.join(USER_DATA_DIR, "image_cache_saved.json")
+SAVED_MAX = 5000  # 已保存账条数硬顶：超出按 t 裁剪最旧记录（只丢标记，不动 output 文件）
 
 # 轻量模式的会话级临时原图目录：ComfyUI 官方 temp 下的插件子目录。
 # 启动/关闭时官方 cleanup_temp_filesystem 会 rmtree 整个 temp（见文件头注释），回收零代码。
@@ -177,7 +197,9 @@ def _load_index():
                 continue
             if key < 0 or not isinstance(arr, list):
                 continue
-            ids = [gid for gid in arr if isinstance(gid, str) and gid in groups][:HISTORY_MAX]
+            # 加载只做硬顶兜底：节点上限（history_max）是 workflow 里的 widget 值，
+            # 索引里没有该信息，按默认值砍会无声丢历史 → 截断只发生在写入侧（execute）
+            ids = [gid for gid in arr if isinstance(gid, str) and gid in groups][:MAX_HISTORY_MAX]
             if ids:
                 drawers[key] = ids
 
@@ -216,6 +238,248 @@ def _save_index():
         print(f"[ImageCache] 警告：索引写盘失败：{e}")
 
 
+# ---------------------------------------------------------------------------
+# 已保存清单（一键保存 / 自动保存共用的全局判重账）
+#
+# 键 = 像素哈希 px（与 groups[gid]["px"] 同一口径）；值 = 已写进 output 的文件相对路径。
+# 判重范围：本插件所有缓存组（旧 ImageCachePreview 与新 ImageCacheSave 共用）；
+# 不追溯旧 SaveImageMetadata 写过的图（那批没有 px 记录，追溯需扫 output 逐图算哈希）。
+# 账内文件被用户手删 → 查询时自动摘除该条，允许重新保存。
+# 保存成功后只删缓存侧 _f（全分辨率原图）以省盘；_p/_t 与抽屉条目保留、output 绝不动。
+# ---------------------------------------------------------------------------
+
+
+def _trim_saved(saved):
+    """按时间裁剪到 SAVED_MAX 条（最旧先丢）。只影响标记，output 文件永不触碰。
+    返回是否有裁剪。"""
+    changed = False
+    while len(saved) > SAVED_MAX:
+        oldest = min(saved, key=lambda k: saved[k].get("t", 0))
+        saved.pop(oldest, None)
+        changed = True
+    return changed
+
+
+def _load_saved():
+    """启动时恢复已保存清单；文件缺失/损坏/条目异常一律跳过；超上限按时间裁剪。"""
+    try:
+        with open(_SAVED_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    saved = raw.get("saved") if isinstance(raw, dict) else None
+    if not isinstance(saved, dict):
+        return {}
+    out = {}
+    for px, entry in saved.items():
+        if not isinstance(px, str) or not _VALID_PX.match(px):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        files = entry.get("files")
+        if not isinstance(files, list):
+            continue
+        # 只收相对路径（账迁移到别的安装目录仍可用；绝对路径一律丢弃）
+        rel = [f for f in files if isinstance(f, str) and f and not os.path.isabs(f)][:4]
+        if not rel:
+            continue
+        t = entry.get("t") if isinstance(entry.get("t"), int) else 0
+        gid = entry.get("gid")
+        if not isinstance(gid, str) or not _VALID_GID.match(gid):
+            gid = ""
+        out[px] = {"files": rel, "t": t, "gid": gid}
+    _trim_saved(out)
+    return out
+
+
+# 模块级已保存清单：与索引同时启动恢复
+_SAVED = _load_saved()
+
+
+def _save_saved():
+    """原子写已保存清单；写失败仅告警，不影响本次保存结果。"""
+    try:
+        os.makedirs(USER_DATA_DIR, exist_ok=True)
+        tmp = _SAVED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"saved": _SAVED}, f, ensure_ascii=False)
+        os.replace(tmp, _SAVED_FILE)
+    except Exception as e:
+        print(f"[ImageCache] 警告：已保存清单写盘失败：{e}")
+
+
+def _output_root():
+    try:
+        return folder_paths.get_output_directory()
+    except Exception:
+        return ""
+
+
+def _saved_abs_files(entry):
+    """清单条目 → 仍然存在的 output 绝对路径列表（相对路径按当前 output 根解析）。"""
+    root = _output_root()
+    out = []
+    for rel in entry.get("files") or []:
+        path = os.path.join(root, rel) if root else rel
+        if os.path.isfile(path):
+            out.append(path)
+    return out
+
+
+def is_saved(px):
+    """px 是否已落盘到 output 且至少一个文件仍在。文件全被手删 → 摘除记录、允许重存。"""
+    if not isinstance(px, str) or not _VALID_PX.match(px):
+        return False
+    with _LOCK:
+        entry = _SAVED.get(px)
+        if not entry:
+            return False
+        if _saved_abs_files(entry):
+            return True
+        _SAVED.pop(px, None)
+        _save_saved()
+        return False
+
+
+def saved_files(px):
+    """只读：px 已保存的文件相对路径列表（不含目录，按 output 根解析）。"""
+    with _LOCK:
+        entry = _SAVED.get(px)
+        return list(entry.get("files") or []) if entry else []
+
+
+def mark_saved(px, files, gid=""):
+    """记账：px 已成功写进 output。files 为相对 output 根的文件名列表。
+    px 非法或 files 为空时静默忽略（不回滚调用方已完成的写盘）。"""
+    if not isinstance(px, str) or not _VALID_PX.match(px):
+        return
+    rel = [f for f in (files or []) if isinstance(f, str) and f]
+    if not rel:
+        return
+    gid = gid if isinstance(gid, str) and _VALID_GID.match(gid) else ""
+    with _LOCK:
+        _SAVED[px] = {"files": rel[:4], "t": int(time.time()), "gid": gid}
+        _trim_saved(_SAVED)
+        _save_saved()
+
+
+def _remove_full_files(gid, info):
+    """删除某组的全分辨率原图（永久 _f + temp 原图）并清 f/tf 标记；_p/_t 不动。
+    删除失败只告警（已保存记录不回滚）。"""
+    info.pop("f", None)
+    info.pop("tf", None)
+    for path in (_group_path(gid, info.get("e", "jpg"), "full"), _temp_full_path(gid)):
+        try:
+            os.remove(path)
+        except OSError as e:
+            if os.path.exists(path):
+                print(f"[ImageCache] 警告：缓存原图删除失败（已保存记录保留）：{path} {e}")
+
+
+def drop_full_by_px(px, gid=None):
+    """保存成功后清理缓存侧全分辨率原图：删除所有同像素组的 _f（完整模式永久文件与
+    轻量模式 temp 原图），并把索引里的 f/tf 标记清掉；_p/_t 与抽屉条目一律保留。
+    gid 非空时该组无论如何都清理（兼容没有 px 的老索引组）。
+    output 已保存文件绝不触碰。删除失败只告警（调用方不得回滚已保存记录）。
+    返回受影响的组数。"""
+    valid_px = isinstance(px, str) and _VALID_PX.match(px)
+    if not valid_px and not gid:
+        return 0
+    dropped = 0
+    with _LOCK:
+        for g, info in list(_INDEX["groups"].items()):
+            if g != gid and (not valid_px or info.get("px") != px):
+                continue
+            _remove_full_files(g, info)
+            dropped += 1
+        if dropped:
+            _save_index()
+    return dropped
+
+
+def retry_saved_full_cleanup():
+    """补删：已保存账里的 px，若缓存池仍留有其 _f（上次删除失败/进程中断），再清一次。
+    只处理「output 文件确实还在」的账目，未保存的原图绝不动。启动加载与整合节点执行时调用。
+    返回本次清理的组数。"""
+    removed = 0
+    with _LOCK:
+        # 按组遍历（组数 ≤ POOL_MAX），避免账目 × 组的平方级扫描
+        for gid, info in list(_INDEX["groups"].items()):
+            px = info.get("px")
+            if not px:
+                continue
+            entry = _SAVED.get(px)
+            if not entry or not _saved_abs_files(entry):
+                continue
+            if not (info.get("f") or os.path.isfile(_temp_full_path(gid))):
+                continue
+            _remove_full_files(gid, info)
+            removed += 1
+        if removed:
+            _save_index()
+    return removed
+
+
+def _unreferenced_candidates():
+    """返回 [(gid, info)]：不被任何抽屉引用、且原图已保存或已失效的缓存组。
+    「原图未保存」的组一律保留（避免误删仅有的一份原图）。调用方须持 _LOCK。"""
+    referenced = set()
+    for arr in _INDEX["drawers"].values():
+        referenced.update(arr)
+    out = []
+    for gid, info in _INDEX["groups"].items():
+        if gid in referenced:
+            continue
+        has_full = bool(info.get("f")) and os.path.isfile(
+            _group_path(gid, info.get("e", "jpg"), "full"))
+        if not has_full:
+            has_full = os.path.isfile(_temp_full_path(gid))
+        px = info.get("px")
+        saved = bool(px) and bool(_SAVED.get(px)) and bool(_saved_abs_files(_SAVED[px]))
+        if has_full and not saved:
+            continue
+        out.append((gid, dict(info)))
+    return out
+
+
+def count_unreferenced():
+    """只读：预计可清理的缓存组数（面板确认弹窗用）。"""
+    with _LOCK:
+        return len(_unreferenced_candidates())
+
+
+def cleanup_unreferenced():
+    """清理未引用缓存：只删既不被任何抽屉引用、且原图已保存或已失效的组。
+    output 已保存文件绝不触碰。返回实际清理组数。"""
+    removed = 0
+    with _LOCK:
+        for gid, info in _unreferenced_candidates():
+            ext = info.get("e", "jpg")
+            for kind in ("preview", "thumb", "full"):
+                try:
+                    os.remove(_group_path(gid, ext, kind))
+                except OSError:
+                    pass
+            try:
+                os.remove(_temp_full_path(gid))
+            except OSError:
+                pass
+            _INDEX["groups"].pop(gid, None)
+            removed += 1
+        if removed:
+            _save_index()
+    return removed
+
+
+def group_info(gid):
+    """只读：取某组的索引信息副本（不存在/非法 gid 返回 None），供一键保存读 px/pi/uid。"""
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        return None
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        return dict(info) if info else None
+
+
 def _norm_key(key):
     """history_key 兜底：-1/非法值归 0 号抽屉（与 TextCacheWithHistory 同一约定）。"""
     try:
@@ -223,6 +487,16 @@ def _norm_key(key):
     except (TypeError, ValueError):
         key = 0
     return 0 if key < 0 else key
+
+
+def _norm_history_max(value):
+    """history_max 兜底：非法值回落默认，再钳制到 [1, min(MAX_HISTORY_MAX, POOL_MAX)]
+    （单节点上限不得超过全局池，否则池淘汰会立刻把它自己的条目摘走）。"""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = DEFAULT_HISTORY_MAX
+    return max(1, min(n, MAX_HISTORY_MAX, POOL_MAX))
 
 
 def _to_u8(t):
@@ -369,7 +643,8 @@ def _prune_pool():
 
 def drawer_items(key):
     """只读：某抽屉的条目清单（最新在前），供前端面板在加载工作流/重启后恢复显示。
-    条目 {gid, w, h, f?, tf?}——f=1 有永久全分辨率文件；tf=1 有会话级临时原图（轻量模式）。
+    条目 {gid, w, h, f?, tf?, sv?, sp?}——f=1 有永久全分辨率文件；tf=1 有会话级临时原图
+    （轻量模式）；sv=1 已保存进 output，sp=首个已保存文件的相对路径（展示用）。
     tf 实时校验文件是否还在（temp 目录可能被系统/用户清理），不在则不下发该标记。"""
     key = _norm_key(key)
     with _LOCK:
@@ -386,6 +661,12 @@ def drawer_items(key):
                     it["f"] = 1
                 elif info.get("tf") and os.path.isfile(_temp_full_path(gid)):
                     it["tf"] = 1
+                px = info.get("px")
+                if px and is_saved(px):
+                    it["sv"] = 1
+                    files = saved_files(px)
+                    if files:
+                        it["sp"] = files[0]
                 out.append(it)
         return out
 
@@ -519,6 +800,92 @@ def reveal_group(gid, kind):
     return True, path
 
 
+_PREFIX_SNAPSHOT_KEYS = ("seed", "steps", "cfg", "sampler_name", "scheduler",
+                         "denoise", "model_name", "width", "height")
+
+
+def _json_scalar(v):
+    """索引落 JSON 时的标量兜底：只保留 JSON 原生类型，其它（numpy 等）置 None。"""
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return None
+
+
+def prefix_snapshot(info):
+    """从保存管线的 info 里摘出文件名占位符所需的最小快照（存进 groups[gid]["pi"]）。
+    一键保存时即使原工作流已变，也能按「这张图当时的 seed/模型」展开 %seed%/%model%；
+    只保留标量 + 正面提示词首行 50 字，避免索引膨胀。"""
+    if not isinstance(info, dict):
+        return None
+    snap = {k: _json_scalar(info.get(k)) for k in _PREFIX_SNAPSHOT_KEYS}
+    pos = (info.get("positive") or "").split("\n")[0].strip()
+    snap["positive"] = str(pos)[:50]
+    return snap
+
+
+def cache_image_batch(image, key=-1, cap=DEFAULT_HISTORY_MAX, store_full=True,
+                      prompt=None, extra_pnginfo=None, parameters="",
+                      save_info=None, owner_id=None):
+    """把一批图写进缓存抽屉（供预览节点与整合节点共用）。
+
+    行为与旧 execute 完全一致：进循环前按 cap 预截断 → 逐张查抽屉像素去重
+    （命中只提到最新位、不新建组）→ 未命中才 _save_group 落盘 → 注册 + 池淘汰。
+    save_info（保存管线 info）非空时，新组额外记录 pi（占位符快照）与 uid（节点 id）。
+    返回 (per_image, items)：per_image[i] = (gid 或 None, px 或 None)，与批次对齐；
+    items = 当前抽屉全量清单（最新在前），供 ui.items / 落盘判重使用。
+    """
+    key = _norm_key(key)
+    cap = _norm_history_max(cap)
+    n = int(image.shape[0])
+    # 进循环前先按本次上限裁一次：把 history_max 调小后，即使本批全被像素去重命中
+    # （下面 continue 分支不走截断）也能立刻收缩，不必等下一张新图。
+    with _LOCK:
+        drawer = _INDEX["drawers"].setdefault(key, [])
+        if len(drawer) > cap:
+            del drawer[cap:]
+            _save_index()
+    snap = prefix_snapshot(save_info)
+    owner = None if owner_id is None else str(owner_id)
+    per_image = []
+    for i in range(n):
+        t_i = image[i].contiguous()
+        try:
+            ph = pixel_hash(t_i)
+        except Exception:
+            ph = None
+        if ph is not None:
+            with _LOCK:
+                drawer = _INDEX["drawers"].setdefault(key, [])
+                hit = next((g for g in drawer
+                            if (_INDEX["groups"].get(g) or {}).get("px") == ph), None)
+                if hit is not None:
+                    # 同像素已在抽屉：仅把它提到最前（=「最新」位），不新建组
+                    if drawer[0] != hit:
+                        drawer.remove(hit)
+                        drawer.insert(0, hit)
+                        _save_index()
+                    per_image.append((hit, ph))
+                    continue
+        gid, info = _save_group(t_i, prompt, extra_pnginfo, parameters,
+                                store_full=bool(store_full))
+        if gid:
+            if ph is not None:
+                info["px"] = ph
+            if snap:
+                info["pi"] = snap
+            if owner is not None:
+                info["uid"] = owner
+            with _LOCK:
+                _INDEX["groups"][gid] = info
+                drawer = _INDEX["drawers"].setdefault(key, [])
+                drawer.insert(0, gid)
+                del drawer[cap:]
+                _prune_pool()
+                _save_index()
+        per_image.append((gid, ph))
+    return per_image, drawer_items(key)
+
+
 class ImageCachePreview(io.ComfyNode):
     """图像缓存预览：大图 + 历史缩略图条（翻页自适应节点宽度），image 原样透传。"""
 
@@ -560,6 +927,18 @@ class ImageCachePreview(io.ComfyNode):
                         "ComfyUI temp 目录（重启自动清空），两种模式右键都能存 PNG 原图或 JPG"
                     ),
                 ),
+                io.Int.Input(
+                    "history_max",
+                    default=DEFAULT_HISTORY_MAX,
+                    min=1,
+                    max=MAX_HISTORY_MAX,
+                    step=1,
+                    advanced=True,
+                    tooltip=(
+                        "本节点历史最多保留多少张（默认 100，范围 1–300）。超出后最旧的只从"
+                        "本节点列表移除，缓存文件由全局图片池（默认 600 组）自动淘汰"
+                    ),
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -575,13 +954,12 @@ class ImageCachePreview(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, history_key=-1, store_full_image=True):
-        key = _norm_key(history_key)
+    def execute(cls, image, history_key=-1, store_full_image=True,
+                history_max=DEFAULT_HISTORY_MAX):
         hidden = getattr(cls, "hidden", None)
         prompt = getattr(hidden, "prompt", None)
         extra_pnginfo = getattr(hidden, "extra_pnginfo", None)
         unique_id = getattr(hidden, "unique_id", None)
-        n = int(image.shape[0])
         # CivitAI/A1111 参数串：同一批执行只提取一次（含模型/LoRA 哈希，有大文件 IO）。
         # 失败不致命——空串时仅不嵌参数串，图片照常缓存。
         parameters = ""
@@ -591,38 +969,21 @@ class ImageCachePreview(io.ComfyNode):
                 _extract_info(prompt, unique_id, w, h, with_hash=True))
         except Exception as e:
             print(f"[ImageCache] 警告：CivitAI 参数串生成失败（不影响缓存）：{e}")
-        # batch 内逐张处理：先查抽屉层像素去重，命中则复用已有条目（提到「最新」位），
-        # 未命中才落盘新组。新组即刻注册进索引——同 batch 内的重复图也能去重。
-        for i in range(n):
-            t_i = image[i].contiguous()
-            try:
-                ph = pixel_hash(t_i)
-            except Exception:
-                ph = None
-            if ph is not None:
-                with _LOCK:
-                    drawer = _INDEX["drawers"].setdefault(key, [])
-                    hit = next((g for g in drawer
-                                if (_INDEX["groups"].get(g) or {}).get("px") == ph), None)
-                    if hit is not None:
-                        # 同像素已在抽屉：仅把它提到最前（=「最新」位），不新建组
-                        if drawer[0] != hit:
-                            drawer.remove(hit)
-                            drawer.insert(0, hit)
-                            _save_index()
-                        continue
-            gid, info = _save_group(t_i, prompt, extra_pnginfo,
-                                    parameters, store_full=bool(store_full_image))
-            if gid:
-                if ph is not None:
-                    info["px"] = ph
-                with _LOCK:
-                    _INDEX["groups"][gid] = info
-                    drawer = _INDEX["drawers"].setdefault(key, [])
-                    drawer.insert(0, gid)
-                    del drawer[HISTORY_MAX:]
-                    _prune_pool()
-                    _save_index()
-        items = drawer_items(key)
+        # 缓存写入统一走 cache_image_batch（与整合节点共用同一实现，避免两套去重逻辑）
+        _, items = cache_image_batch(
+            image, history_key, history_max, store_full_image,
+            prompt, extra_pnginfo, parameters,
+        )
         # ui.items 必须是列表：后端会把每个 ui 值当可迭代对象展开成 output 数组
         return io.NodeOutput(image, ui={"items": items})
+
+
+# 启动补删：上次保存成功但 _f 删除失败时，按已保存账再清一次，避免永久双份占盘。
+# 只处理 output 文件确实还在的账目；异常只告警，不影响插件加载。
+try:
+    if _SAVED:
+        _RETRIED = retry_saved_full_cleanup()
+        if _RETRIED:
+            print(f"[ImageCache] 启动补删：已清理 {_RETRIED} 组已保存缓存原图")
+except Exception as _e:  # pragma: no cover
+    print(f"[ImageCache] 警告：启动补删失败（不影响运行）：{_e}")

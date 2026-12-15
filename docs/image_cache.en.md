@@ -2,7 +2,7 @@
 
 [中文](image_cache.zh-CN.md) | [Back to home](../README.md)
 
-A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node.
+A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node. For the combined "preview + one-click save to `output/`" form, see [Image Cache Preview & Save](image_cache_save.en.md).
 
 **Category:** `0DAYE`
 
@@ -12,6 +12,8 @@ A preview node with history: every image flowing through it is archived automati
 |---|---|
 | `image` | Image to preview (required). Every image passing through is archived into the history cache |
 | `history_key` | Advanced, default `-1`. `-1` = auto: the frontend writes the current node instance id, giving each node its own history; identical numbers make multiple nodes share one history |
+| `store_full_image` | Advanced, default on. On = full mode (also store a full-resolution PNG under `user/0DAYE/`); off = lightweight mode (the original goes to the official `temp/`, wiped on restart) |
+| `history_max` | Advanced, default `100`, range `1–300`, step 1. How many entries this node keeps; beyond that the oldest are dropped from this node's list (files are reclaimed by the global image pool). Lowering it shrinks the list **on the next run**; loading applies only the 300-entry hard cap, never the default 100 |
 
 | Output | Description |
 |---|---|
@@ -25,7 +27,7 @@ The node is registered as an output node: **it runs and records even when its ou
 ┌───────────────────────┐
 │                       │
 │     main preview      │  ← resizes with the node (min ~160px)
-│                  3/50 │  ← corner badge: index / total
+│                3/100 │  ← corner badge: index / total; shows "· full" when the cap is reached
 ├───────────────────────┤
 │ □ □ □ □ □ □ □ □       │  ← thumbnail strip: newest left, oldest right, current highlighted
 ├───────────────────────┤
@@ -78,14 +80,18 @@ Two-level capacity; disk usage is independent of node count and workflow count:
 
 | Level | Limit | Notes |
 |---|---|---|
-| Per-node history (drawer) | 50 entries | A lightweight index (id + size only) per `history_key`; nodes don't affect each other |
-| Global image pool | **300 groups** | Shared by all nodes; overflow evicts the oldest by LRU and removes it from every node's list |
+| Per-node history (drawer) | **100 entries** by default (`history_max`, adjustable 1–300) | A lightweight index (id + size only) per `history_key`; nodes don't affect each other |
+| Global image pool | **600 groups** (override with `0DAYE_IMAGE_CACHE_POOL_MAX`, floor 100) | Shared by all nodes; overflow evicts the oldest by LRU and removes it from every node's list |
 
-So no matter how many preview nodes or saved workflows you have, the cache directory holds at most 300 groups.
+So no matter how many preview nodes or saved workflows you have, the cache directory holds at most `POOL_MAX` groups (600 by default). A node's cap never exceeds the global pool (parameter max 300, further clamped to `POOL_MAX` at runtime).
+
+- **Truncation happens on write**: after new images are inserted, the drawer is cut to `history_max`; dropped entries leave only the node's list and their files are reclaimed by the global pool's LRU (the Clear button works the same way and never deletes files directly).
+- **Load fallback**: `history_max` lives in the workflow widget rather than the index, so loading keeps at most 300 entries (`MAX_HISTORY_MAX`) instead of silently trimming to the default 100.
+- **Lowering takes effect next run**: reducing `history_max` does not delete the current list immediately; the drawer shrinks on the next execution (new image or duplicate hit).
 
 - Full mode: three files per group — large image capped at **1024px** (in-node display), thumbnail at **160px**, and a **full-resolution PNG with workflow metadata**; lightweight mode keeps only the first two in `user/0DAYE/`, with the full-resolution PNG in the official `temp/` (session-scoped, cleared on restart, not counted here). Originals from both modes take part in session-level content dedup: when pixel-identical to an ImageCompare file they share the same physical data via a hard link (file names unchanged, disk usage stays at one copy).
 - Large/thumbnail files are JPEG (quality 92) without alpha, PNG with alpha.
-- Rough disk usage: full mode 300 groups ≈ **0.3–1.2 GB** (depends on output resolution); lightweight mode `user/0DAYE/` side ≈ **20–60 MB**, while the `temp/` side accumulates over the session and is released when ComfyUI closes.
+- Rough disk usage: full mode 600 groups ≈ **0.6–2.4 GB** (depends on output resolution); lightweight mode `user/0DAYE/` side ≈ **40–120 MB**, while the `temp/` side accumulates over the session and is released when ComfyUI closes. Lower it with the `0DAYE_IMAGE_CACHE_POOL_MAX` environment variable (e.g. 300) if needed.
 
 ## Storage location
 
@@ -103,9 +109,9 @@ Compared with official directories:
 |---|---|---|
 | `temp/` | Native preview nodes; **this node's lightweight-mode originals** (`temp/0DAYE_image_cache/`, session-level hard-link dedup — one physical copy) | Wiped on ComfyUI startup and shutdown |
 | `output/` | Save nodes | Kept forever, shown in the Assets panel |
-| `user/0DAYE/image_cache/` | **this node** (previews/thumbnails + full-mode originals) | Survives restarts, not shown in Assets, auto-evicted by the global 300-group cap |
+| `user/0DAYE/image_cache/` | **this node** (previews/thumbnails + full-mode originals) | Survives restarts, not shown in Assets, auto-evicted by the global `POOL_MAX` (600 by default) cap |
 
-**The Clear button only clears this node's list; it does not delete cached files** — files are a shared global pool that other nodes may still reference, so they are released only by LRU eviction beyond 300 groups.
+**The Clear button only clears this node's list; it does not delete cached files** — files are a shared global pool that other nodes may still reference, so they are released only by LRU eviction beyond `POOL_MAX` groups.
 
 ## Dual-engine compatibility
 

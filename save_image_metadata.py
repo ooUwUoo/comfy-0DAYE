@@ -995,6 +995,72 @@ def _sanitize_obj(obj):
     return obj
 
 
+def write_image_files(arr, img, full_output_folder, base, *,
+                      save_png=True, extra=None, quality=85,
+                      write_params=False, params="",
+                      write_workflow=False, meta_prompt=None,
+                      meta_pnginfo=None, save_workflow_json=False,
+                      extra_pnginfo=None):
+    """把一张图写成输出文件，返回本次实际写出的文件名列表（不含目录）。
+
+    与 SaveImageMetadata.execute 原循环体逐字等价（PNG 主格式 + 可选 JPEG/WEBP +
+    可选独立工作流 JSON）。抽成公共函数供「保存图像元数据」「图像缓存预览 + 保存」
+    以及一键保存路由共用，落盘字节口径完全一致。
+    """
+    written = []
+    if save_png:
+        file = base + ".png"
+        pnginfo = PngInfo()
+        if write_params:
+            pnginfo.add_text("parameters", params)  # CivitAI 读取点
+        if write_workflow:
+            if meta_prompt is not None:
+                pnginfo.add_text("prompt", json.dumps(meta_prompt))
+            if meta_pnginfo:
+                for key in meta_pnginfo:  # 与官方 SaveImage 同约定：可拖回恢复工作流
+                    pnginfo.add_text(key, json.dumps(meta_pnginfo[key]))
+        # 编码等级与官方 SaveImage 一致（4），并经会话级编码缓存：与图像缓存预览
+        # 节点串联时同像素只压缩一次，tEXt 仍由本节点在落盘时单独插入
+        write_png(os.path.join(full_output_folder, file), arr, img, pnginfo,
+                  compress_level=PNG_COMPRESS_LEVEL)
+        written.append(file)
+
+    if extra == "JPEG":
+        file = base + ".jpg"
+        jpg = img if img.mode == "RGB" else img.convert("RGB")  # JPEG 不支持 alpha
+        exif = Image.Exif()
+        if write_params:
+            # UserComment 必须进 EXIF 子 IFD（0x8769）——直接 exif[0x9286] 会落根 IFD，
+            # 按规范解析的 CivitAI/exiftool 可能读不到（2026-10-24 Pillow 实测）
+            exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(params)
+        jpg.save(os.path.join(full_output_folder, file), "JPEG",
+                 quality=quality, exif=exif)
+        written.append(file)
+    elif extra == "WEBP":
+        file = base + ".webp"
+        exif = Image.Exif()
+        if write_params:
+            exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(params)
+        # method=4 是 Pillow 的均衡档（默认值，显式写出避免版本差异）：
+        # WEBP 的耗时主要在编码器搜索强度，quality 保持用户画质档（默认 85）
+        img.save(os.path.join(full_output_folder, file), "WEBP",
+                 quality=quality, method=4, exif=exif)
+        written.append(file)
+
+    # 独立工作流 JSON：与图片同名 .json（UI 格式，可拖回恢复）；脱敏复用 PNG 那份结果
+    if save_workflow_json and extra_pnginfo is not None:
+        wf_data = (meta_pnginfo or {}).get("workflow")
+        if wf_data is not None:
+            json_file = base + ".json"
+            try:
+                with open(os.path.join(full_output_folder, json_file), "w", encoding="utf-8") as f:
+                    json.dump(wf_data, f, ensure_ascii=False, indent=2)
+                written.append(json_file)
+            except OSError as e:
+                print(f"[SaveImageMetadata] 警告：工作流 JSON 保存失败：{e}")
+    return written
+
+
 # ---------------------------------------------------------------------------
 # 节点本体
 # ---------------------------------------------------------------------------
@@ -1223,54 +1289,14 @@ class SaveImageMetadata(io.ComfyNode):
             arr = np.clip(255.0 * image.cpu().numpy(), 0, 255).astype(np.uint8)
             img = Image.fromarray(arr)
             base = filename.replace("%batch_num%", str(batch_number)) + f"_{counter:05}_"
-
-            if save_png:
-                file = base + ".png"
-                pnginfo = PngInfo()
-                if write_params:
-                    pnginfo.add_text("parameters", params)  # CivitAI 读取点
-                if write_workflow:
-                    if meta_prompt is not None:
-                        pnginfo.add_text("prompt", json.dumps(meta_prompt))
-                    if meta_pnginfo:
-                        for key in meta_pnginfo:  # 与官方 SaveImage 同约定：可拖回恢复工作流
-                            pnginfo.add_text(key, json.dumps(meta_pnginfo[key]))
-                # 编码等级与官方 SaveImage 一致（4），并经会话级编码缓存：与图像缓存预览
-                # 节点串联时同像素只压缩一次，tEXt 仍由本节点在落盘时单独插入
-                write_png(os.path.join(full_output_folder, file), arr, img, pnginfo,
-                          compress_level=PNG_COMPRESS_LEVEL)
-
-            if extra == "JPEG":
-                file = base + ".jpg"
-                jpg = img if img.mode == "RGB" else img.convert("RGB")  # JPEG 不支持 alpha
-                exif = Image.Exif()
-                if write_params:
-                    # UserComment 必须进 EXIF 子 IFD（0x8769）——直接 exif[0x9286] 会落根 IFD，
-                    # 按规范解析的 CivitAI/exiftool 可能读不到（2026-10-24 Pillow 实测）
-                    exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(params)
-                jpg.save(os.path.join(full_output_folder, file), "JPEG",
-                         quality=q_val, exif=exif)
-            elif extra == "WEBP":
-                file = base + ".webp"
-                exif = Image.Exif()
-                if write_params:
-                    exif.get_ifd(0x8769)[0x9286] = _user_comment_bytes(params)
-                # method=4 是 Pillow 的均衡档（默认值，显式写出避免版本差异）：
-                # WEBP 的耗时主要在编码器搜索强度，quality 保持用户画质档（默认 85）
-                img.save(os.path.join(full_output_folder, file), "WEBP",
-                         quality=q_val, method=4, exif=exif)
-
-            # 独立工作流 JSON：与图片同名 .json（UI 格式，可拖回恢复）；脱敏复用 PNG 那份结果
-            if save_workflow_json and extra_pnginfo is not None:
-                wf_data = (meta_pnginfo or {}).get("workflow")
-                if wf_data is not None:
-                    json_file = base + ".json"
-                    try:
-                        with open(os.path.join(full_output_folder, json_file), "w", encoding="utf-8") as f:
-                            json.dump(wf_data, f, ensure_ascii=False, indent=2)
-                    except OSError as e:
-                        print(f"[SaveImageMetadata] 警告：工作流 JSON 保存失败：{e}")
-
+            write_image_files(
+                arr, img, full_output_folder, base,
+                save_png=save_png, extra=extra, quality=q_val,
+                write_params=write_params, params=params,
+                write_workflow=write_workflow, meta_prompt=meta_prompt,
+                meta_pnginfo=meta_pnginfo, save_workflow_json=save_workflow_json,
+                extra_pnginfo=extra_pnginfo,
+            )
             counter += 1  # 同一张图的两种格式共用编号，下一张图再递增
 
         # 返回 ui：节点本身仍无预览窗口（filename_prefix 是纯字符串条目，不触发图片预览）。

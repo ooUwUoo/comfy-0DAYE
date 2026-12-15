@@ -20,6 +20,13 @@ import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPan
 //    （TextCache 同构 config 实测中招），节点创建/加载后补写 _visibility.surfaces（见 ADV_WIDGETS）。
 const DEFAULT_W = 295;
 
+// 高级整合版节点（图像缓存预览 + 保存）：复用本文件的前缀助手面板与 mode 联动，
+// 但节点默认尺寸 / 面板占位由 image_cache.js（预览面板属主）统一负责，这里不再 setSize。
+const MERGED_NODE = "0DAYE_ImageCacheSave";
+function isMergedNode(n) {
+    return n?.comfyClass === MERGED_NODE || n?.type === MERGED_NODE;
+}
+
 // 原生模式下被夺权的开关（参数串/LoRA 强制不写、工作流强制嵌，与后端短路一致）
 const NATIVE_DISABLED = ["embed_parameters", "embed_lora", "embed_workflow"];
 
@@ -61,7 +68,7 @@ const FALLBACK_TAGS = [
 const ADV_WIDGETS = [
     "quality", "sanitize",
     "embed_parameters", "embed_lora", "embed_workflow", "save_workflow_json",
-    "seed_override", "steps_override", "lora_override",
+    "seed_override", "steps_override", "lora_override", "lora_node_id",
     "positive_node_id", "negative_node_id", "sampler_node_id", "model_node_id",
 ];
 function applyAdvancedFallback(node) {
@@ -1165,10 +1172,14 @@ app.registerExtension({
         // 引擎现场切换（不刷新页面）：切到 Vue → 本类折叠态节点统一收缩；切回旧版 → 撑回全高
         onEngineSwitch((vue) => {
             for (const n of app.graph?._nodes ?? []) {
-                if (n?.comfyClass !== "SaveImageMetadata" && n?.type !== "SaveImageMetadata") continue;
+                const sim = n?.comfyClass === "SaveImageMetadata" || n?.type === "SaveImageMetadata";
+                if (!sim && !isMergedNode(n)) continue;
                 try {
-                    if (vue) collapseFit(n);
-                    else n.expandToFitContent?.();
+                    // 整合节点不参与这里的折叠/撑回（尺寸归 image_cache.js 管），只重刷前缀面板
+                    if (sim) {
+                        if (vue) collapseFit(n);
+                        else n.expandToFitContent?.();
+                    }
                     n?._odPx?.applyRoot?.();   // root 像素高/flex 按新引擎重刷（Vue 写死、旧版清残留）
                     n?._odPx?.nudge?.(1);      // 切回旧版：补推 computedHeight（切到 Vue 时内部自动跳过）
                 } catch (_) {}
@@ -1178,7 +1189,8 @@ app.registerExtension({
             try {
                 const id = e.detail?.node ?? e.detail?.display_node;
                 const n = app.graph?.getNodeById?.(id);
-                if (!n || (n.comfyClass !== "SaveImageMetadata" && n.type !== "SaveImageMetadata")) return;
+                if (!n || (n.comfyClass !== "SaveImageMetadata" && n.type !== "SaveImageMetadata"
+                    && !isMergedNode(n))) return;
                 // 优先用后端返回的原始模板值（filename_prefix 被拖成输入端口时 widget 值可能过期），
                 // 取不到再回退当前 widget 值
                 const fromEvent = e.detail?.output?.filename_prefix;
@@ -1193,31 +1205,35 @@ app.registerExtension({
     },
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData?.name !== "SaveImageMetadata") return;
+        if (nodeData?.name !== "SaveImageMetadata" && nodeData?.name !== MERGED_NODE) return;
 
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const r = onNodeCreated?.apply(this, arguments);
             try {
+                // 整合节点：尺寸/占位归 image_cache.js（预览面板属主），这里只挂面板与联动
+                const merged = isMergedNode(this);
                 hookModeWidget(this);
                 applyModeState(this);
                 attachPrefixHelper(this);
-                ensurePanelSpace(this);
+                if (!merged) ensurePanelSpace(this);
                 applyAdvancedFallback(this); // advanced 折叠兜底（幂等）
                 // 折叠态高度自适应（仅 Nodes 2.0）：折叠只是渲染层过滤、size 不会自动收缩，
                 // 新建即收缩到折叠态实际高度；工作流加载走 configure 不动保存尺寸。
                 installCollapseFit(this);
-                collapseFit(this);
-                // 新建节点统一宽度 DEFAULT_W：新前端在 onNodeCreated 时 size 尚未计算（为 [0,0]），
-                // 需延迟到下一帧 setSize，否则 setSize 被跳过、宽度停留在默认 400。
-                setTimeout(() => {
-                    if (this._odConfigured) return;  // 工作流加载的节点保留保存尺寸
-                    const h = Array.isArray(this.size) && this.size[1] ? this.size[1] : this.computeSize?.()?.[1];
-                    if (h) this.setSize([DEFAULT_W, h]);
-                    // 二次收缩（双保险）：同步阶段 node.size 还是 [0,0]、computeSize 时机不稳，
-                    // 若同步 collapseFit 未生效，上面 h 会取到全展开高 → 这里在宽度落定后再收一次
+                if (!merged) {
                     collapseFit(this);
-                }, 0);
+                    // 新建节点统一宽度 DEFAULT_W：新前端在 onNodeCreated 时 size 尚未计算（为 [0,0]），
+                    // 需延迟到下一帧 setSize，否则 setSize 被跳过、宽度停留在默认 400。
+                    setTimeout(() => {
+                        if (this._odConfigured) return;  // 工作流加载的节点保留保存尺寸
+                        const h = Array.isArray(this.size) && this.size[1] ? this.size[1] : this.computeSize?.()?.[1];
+                        if (h) this.setSize([DEFAULT_W, h]);
+                        // 二次收缩（双保险）：同步阶段 node.size 还是 [0,0]、computeSize 时机不稳，
+                        // 若同步 collapseFit 未生效，上面 h 会取到全展开高 → 这里在宽度落定后再收一次
+                        collapseFit(this);
+                    }, 0);
+                }
                 // 新建节点自动填入最近使用第一条：仅当值仍是后端默认值、且不是工作流加载/粘贴
                 // （加载/粘贴会先走 configure，_odConfigured 置位，保存值优先）
                 const fw = findWidget(this, "filename_prefix");
@@ -1238,11 +1254,14 @@ app.registerExtension({
             this._odConfigured = true;  // 标记加载来源：onNodeCreated 的自动填入让位保存值
             const r = configure?.apply(this, arguments);
             try {
+                const merged = isMergedNode(this);
                 hookModeWidget(this);
                 applyModeState(this);
                 attachPrefixHelper(this);
-                ensurePanelSpace(this);
-                migrateLegacyDefault(this); // 仍是旧默认值才迁移（加载/粘贴），自定义值不动
+                if (!merged) {
+                    ensurePanelSpace(this);
+                    migrateLegacyDefault(this); // 仍是旧默认值才迁移（加载/粘贴），自定义值不动
+                }
                 syncPrefixPanel(this, true); // 加载后草稿以保存值为准（清掉默认值留下的「未应用」态）
                 applyAdvancedFallback(this); // advanced 折叠兜底（幂等）
                 installCollapseFit(this); // 只装访问器不收缩：加载节点尊重保存尺寸，后续手动折叠才收缩

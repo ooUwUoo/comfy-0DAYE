@@ -20,6 +20,14 @@ import { app } from "../../../scripts/app.js";
 import { isVueNodes, installCollapseFit } from "./od_engine.js";
 
 const NODE_NAME = "0DAYE_ImageCachePreview";
+// 高级整合版节点：预览面板 + 一键保存共用本文件的面板实现（旧节点行为不变）
+const NODE_SAVE = "0DAYE_ImageCacheSave";
+const NODE_NAMES = new Set([NODE_NAME, NODE_SAVE]);
+function isSaveNode(node) {
+  return node?.comfyClass === NODE_SAVE || node?.type === NODE_SAVE;
+}
+// 正在保存的 gid：点击后立即禁用按钮直到返回，避免连点并发写两份
+const savingGids = new Set();
 const THUMB_W = 56; // 缩略图边长（px）
 const THUMB_H = 56;
 const THUMB_GAP = 4; // 缩略图间距
@@ -36,7 +44,7 @@ const MIN_CONTENT = THUMB_ROW_H + PAGER_H + PAD_V + GAP;
 // —— advanced 折叠兜底（与 save_image_metadata.js 同款机制，实测踩坑勿删）——
 // 后端已给 history_key/store_full_image 声明 advanced=True，但新前端 V1→V2 转换层可能丢标记；
 // 补写 options.advanced + _visibility.surfaces（canvas 面必须保持 'shown'，否则旧版画得出点不动）。
-const ADV_WIDGETS = ["history_key", "store_full_image"];
+const ADV_WIDGETS = ["history_key", "store_full_image", "history_max"];
 function applyAdvancedFallback(node) {
   for (const name of ADV_WIDGETS) {
     const w = node?.widgets?.find((x) => x?.name === name);
@@ -52,6 +60,9 @@ function applyAdvancedFallback(node) {
 }
 const DEFAULT_W = 360; // 新建节点默认宽
 const DEFAULT_H = 430; // 新建节点默认高
+// 整合节点：预览区 + 前缀助手面板 + 余量；尺寸唯一属主在本文件（save_image_metadata.js
+// 对新节点跳过它自己的 setSize/ensurePanelSpace，避免两处同帧抢尺寸）
+const DEFAULT_H_SAVE = 660;
 const STYLE_ID = "0daye-icp-style";
 
 function ensureStyle() {
@@ -76,17 +87,30 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
     .od-icp-badge{position:absolute;right:4px;bottom:4px;padding:0 5px;border-radius:3px;
       background:rgba(12,12,16,.72);color:#cfcfd6;font-size:11px;line-height:16px;display:none;
       pointer-events:none;}
+    /* 一键保存（仅整合节点显示）：大图右上角浮动按钮 + 自动保存角标 */
+    .od-icp-save{position:absolute;right:4px;top:4px;display:none;z-index:4;
+      border:1px solid #4a4a55;background:rgba(30,30,36,.9);color:#cfcfd6;border-radius:3px;
+      padding:0 8px;font-size:11px;height:22px;line-height:20px;cursor:pointer;
+      font-family:Consolas,'Microsoft YaHei',monospace;}
+    .od-icp-save:hover:not(:disabled){border-color:#7a7a88;background:#33333c;}
+    .od-icp-save:disabled{opacity:.55;cursor:default;}
+    .od-icp-save.saved{border-color:#5a7a4a;color:#cfe8c0;}
+    .od-icp-auto{position:absolute;left:4px;top:4px;display:none;z-index:4;pointer-events:none;
+      padding:0 5px;border-radius:3px;background:rgba(60,40,20,.85);color:#f0d0a0;
+      font-size:11px;line-height:16px;}
     .od-icp-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
       color:#6b7280;font-size:12px;}
     .od-icp-thumbs{flex:none;height:${THUMB_ROW_H}px;display:flex;align-items:center;gap:${THUMB_GAP}px;
       overflow:hidden;padding:0 1px;}
     .od-icp-thumbs:empty{visibility:hidden;}
-    .od-icp-thumb{flex:none;width:${THUMB_W}px;height:${THUMB_H}px;border:1px solid #3a3a44;border-radius:2px;
+    .od-icp-thumb{position:relative;flex:none;width:${THUMB_W}px;height:${THUMB_H}px;border:1px solid #3a3a44;border-radius:2px;
       overflow:hidden;cursor:pointer;box-sizing:border-box;background:#1c1c22;}
     .od-icp-thumb:hover{border-color:#7a7a88;}
     .od-icp-thumb.on{border-color:#8a6;box-shadow:0 0 0 1px #8a6 inset;}
     .od-icp-thumb img{width:100%;height:100%;object-fit:cover;display:block;user-select:none;
       -webkit-user-drag:none;}
+    .od-icp-thumb .od-icp-sv{position:absolute;right:2px;top:2px;width:7px;height:7px;
+      border-radius:50%;background:#8ac47a;box-shadow:0 0 0 1px rgba(12,12,16,.8);pointer-events:none;}
     .od-icp-pager{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:4px;
       min-height:${PAGER_H}px;}
     .od-icp-pager button{flex:none;border:1px solid #4a4a55;background:#26262d;color:#cfcfd6;
@@ -135,7 +159,25 @@ function makeDom() {
   const empty = document.createElement("div");
   empty.className = "od-icp-empty";
   empty.textContent = "执行后显示图像";
-  stage.append(big, badge, empty);
+  // 一键保存按钮与「自动保存：开」角标只在整合节点显示（旧预览节点保持原样）
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "od-icp-save";
+  saveBtn.textContent = "保存这张";
+  saveBtn.title = "按本节点的保存设置写入 output";
+  const autoChip = document.createElement("div");
+  autoChip.className = "od-icp-auto";
+  autoChip.textContent = "自动保存：开";
+  autoChip.title = "save_to_disk 已打开：每次执行都会按保存设置写入 output";
+  stage.append(big, badge, empty, saveBtn, autoChip);
+  // 大图恒用 _p（预览图），从不读 _f：保存成功后清理 _f 不影响大图显示。
+  // 仅当 _p 文件缺失（极端情况）才降级到 _t，避免出现空白。
+  big.addEventListener("error", () => {
+    const gid = big.dataset.gid;
+    if (!gid) return;
+    const thumb = viewURL(gid, "thumb");
+    if (big.getAttribute("src") !== thumb) big.src = thumb;
+  });
 
   const thumbs = document.createElement("div");
   thumbs.className = "od-icp-thumbs";
@@ -163,13 +205,16 @@ function makeDom() {
   const btnNextImg = mkBtn("下一张 ▶", "下一张（更旧的一张，跨页自动翻页）", "nextimg");
   const btnClear = mkBtn("清空", "清空本节点的历史记录（仅清除本节点列表，不影响其它节点）", "clear");
   btnClear.classList.add("danger");
+  const btnCleanup = mkBtn("清理未引用", "清理未被任何抽屉引用、且原图已保存或已失效的缓存（不会删除 output 已保存文件）", "cleanup");
+  btnCleanup.classList.add("od-icp-cleanup");
   pager.append(btnNewest, btnPrevPage, pageLabel, btnNextPage, btnOldest, sep,
-    btnPrevImg, btnNextImg, btnClear);
+    btnPrevImg, btnNextImg, btnClear, btnCleanup);
 
   root.append(stage, thumbs, pager);
   return {
-    root, stage, big, badge, empty, thumbs, pager,
-    btnNewest, btnPrevPage, btnNextPage, btnOldest, btnPrevImg, btnNextImg, btnClear, pageLabel,
+    root, stage, big, badge, empty, thumbs, pager, saveBtn, autoChip,
+    btnNewest, btnPrevPage, btnNextPage, btnOldest, btnPrevImg, btnNextImg, btnClear,
+    btnCleanup, pageLabel,
   };
 }
 
@@ -201,6 +246,8 @@ function renderBig(p) {
   if (!has) {
     p.big.dataset.gid = "";
     p.big.removeAttribute("src");
+    if (p.saveBtn) p.saveBtn.style.display = "none";
+    if (p.autoChip) p.autoChip.style.display = "none";
     return;
   }
   const idx = Math.max(0, Math.min(total - 1, st.index));
@@ -214,8 +261,51 @@ function renderBig(p) {
       p.big.dataset.gid = it.gid;
       p.big.src = expected;
     }
-    p.badge.textContent = `${idx + 1}/${total}`;
+    // 达到本节点上限时提示可调大（history_max 为高级参数；后端按该值截断抽屉）
+    // 注：badge 是 pointer-events:none，tooltip 只能挂到 stage 上才生效
+    const cap = capOf(p.node);
+    const full = cap > 0 && total >= cap;
+    const saved = !!it.sv;
+    p.badge.textContent = (full ? `${idx + 1}/${total} · 已满` : `${idx + 1}/${total}`)
+      + (saved ? " · 已保存" : "");
+    p.stage.title = full ? `已达本节点上限 ${cap} 张，可在高级参数 history_max 调大` : "";
+    updateSaveButton(p, it, saved);
   }
+}
+
+// 一键保存按钮 / 自动保存角标（仅整合节点）：状态以后端 sv/sp 为准
+function updateSaveButton(p, it, saved) {
+  if (!p.saveBtn || !p.autoChip) return;
+  if (!isSaveNode(p.node)) {
+    p.saveBtn.style.display = "none";
+    p.autoChip.style.display = "none";
+    return;
+  }
+  const hasFullRes = hasFull(it);
+  const saving = savingGids.has(it.gid);
+  p.saveBtn.style.display = "block";
+  p.saveBtn.classList.toggle("saved", saved);
+  // 连点防护：点击后立即进入「保存中…」并禁用，直到后端返回
+  p.saveBtn.textContent = saving ? "保存中…" : (saved ? "已保存" : "保存这张");
+  p.saveBtn.dataset.gid = it.gid;
+  p.saveBtn.disabled = saving || (!saved && !hasFullRes);
+  if (saving) {
+    p.saveBtn.title = "正在写入 output…";
+  } else if (saved) {
+    // 已保存的图，缓存侧原图会被清理（同像素所有组一致），这里明确告知
+    p.saveBtn.title = `已保存到 output：${it.sp || "（清单里有记录）"}`
+      + (hasFullRes ? "" : "；缓存侧原图已清理，缩略图/预览仍保留");
+  } else {
+    p.saveBtn.title = hasFullRes
+      ? "按本节点保存设置（前缀/格式/画质/元数据/脱敏）写入 output"
+      : "原图已失效（轻量模式 temp 重启清空），无法保存原图";
+  }
+  p.autoChip.style.display = widgetValue(p.node, "save_to_disk", false) ? "block" : "none";
+}
+
+function widgetValue(node, name, def) {
+  const w = node?.widgets?.find((x) => x?.name === name);
+  return w ? w.value : def;
 }
 
 // —— 渲染：全量（大图 + 缩略图条 + 操作栏）——
@@ -228,6 +318,10 @@ function render(p) {
   if (empty && empty !== p.empty) p.empty = empty;
   const badge = p.stage.querySelector(".od-icp-badge");
   if (badge && badge !== p.badge) p.badge = badge;
+  const saveBtn = p.stage.querySelector(".od-icp-save");
+  if (saveBtn && saveBtn !== p.saveBtn) p.saveBtn = saveBtn;
+  const autoChip = p.stage.querySelector(".od-icp-auto");
+  if (autoChip && autoChip !== p.autoChip) p.autoChip = autoChip;
   renderBig(p);
   renderThumbs(p);
   renderPager(p);
@@ -259,7 +353,19 @@ function renderThumbs(p) {
     im.src = viewURL(it.gid, "thumb");
     im.loading = "lazy";
     im.draggable = false;
+    // 竞态兜底：拉完清单到图片真正加载之间该组可能刚被全局池淘汰（后端 404），
+    // 直接摘掉这一格，避免留下一个空白破图格（下一次 executed/list 刷新会补全列表）
+    im.addEventListener("error", () => box.remove());
     box.appendChild(im);
+    if (it.sv) {
+      const mark = document.createElement("span");
+      mark.className = "od-icp-sv";
+      // 同像素组的原图会被统一清理：明确提示，避免与「保存 PNG 原图」的语义混淆
+      const gone = hasFull(it) ? "" : "（原图已清理）";
+      mark.title = `已保存：${it.sp || ""}${gone}`;
+      box.appendChild(mark);
+      box.title += ` · 已保存${gone}`;
+    }
     box.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     box.addEventListener("contextmenu", (ev) => openContextMenu(p, ev, it));
     box.addEventListener("click", (ev) => {
@@ -294,6 +400,8 @@ function renderPager(p) {
   p.btnPrevImg.disabled = noItems || st.index <= 0; // 上一张 = 更新
   p.btnNextImg.disabled = noItems || st.index >= total - 1; // 下一张 = 更旧
   p.btnClear.disabled = noItems;
+  // 「清理未引用」只对整合节点显示（旧预览节点保持原样；清空按钮语义不同，不混用）
+  if (p.btnCleanup) p.btnCleanup.style.display = isSaveNode(p.node) ? "" : "none";
 }
 
 // —— 视图状态同步入口：替换条目列表（新图/加载恢复/清空共用）——
@@ -425,6 +533,120 @@ async function saveImage(p, it, fmt) {
     alert(`保存失败：${e.message}`);
   }
 }
+// —— 一键保存到 output（仅整合节点）——
+// 直接读取节点当前 widget 值发给后端：前缀/子目录、格式、画质、元数据/工作流嵌入、
+// 脱敏与各类兜底 ID 全部沿用保存节点的规则；后端不接受任何路径字段。
+function collectSaveCfg(node) {
+  const w = (name, def) => widgetValue(node, name, def);
+  const n = (name, def) => {
+    const v = Number(w(name, def));
+    return Number.isFinite(v) ? v : def;
+  };
+  return {
+    prefix: String(w("filename_prefix", "0DAYE/cache_save")),
+    save_png: !!w("save_png", true),
+    extra_format: String(w("extra_format", "JPEG")),
+    quality: n("quality", 85),
+    mode: String(w("mode", "CivitAI 元数据")),
+    embed_parameters: !!w("embed_parameters", true),
+    embed_lora: !!w("embed_lora", true),
+    embed_workflow: !!w("embed_workflow", false),
+    save_workflow_json: !!w("save_workflow_json", false),
+    sanitize: !!w("sanitize", true),
+    positive_node_id: n("positive_node_id", -1),
+    negative_node_id: n("negative_node_id", -1),
+    sampler_node_id: n("sampler_node_id", -1),
+    seed_override: n("seed_override", -1),
+    steps_override: n("steps_override", -1),
+    model_node_id: n("model_node_id", -1),
+    lora_node_id: n("lora_node_id", -1),
+    lora_override: String(w("lora_override", "")),
+  };
+}
+
+async function saveToOutput(p, it) {
+  if (!it?.gid || savingGids.has(it.gid)) return;
+  savingGids.add(it.gid);
+  render(p); // 立即进入「保存中…」并禁用，连点不会发第二个请求
+  const payload = { id: it.gid, ...collectSaveCfg(p.node) };
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/image_cache/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.ok) {
+      const err = d?.error || String(r.status);
+      if (err === "full_missing") {
+        flashInfo(p, "原图已失效（轻量模式 temp 重启清空），无法保存原图");
+      } else if (err === "invalid_prefix") {
+        alert("保存失败：filename_prefix 为空或含非法路径（不能是绝对路径 / 不能含 ..）");
+      } else if (err === "no_format") {
+        alert("保存失败：save_png 关 且 附带格式=不保存，没有可写的格式");
+      } else {
+        alert(`保存失败：${err}`);
+      }
+      return;
+    }
+    if (d.already) {
+      if (Array.isArray(d.files) && d.files.length) { it.sv = 1; it.sp = d.files[0]; }
+      flashInfo(p, `已保存：${d.files?.[0] || it.sp || ""}`);
+    } else if (Array.isArray(d.files) && d.files.length) {
+      it.sv = 1;
+      it.sp = d.files[0];
+      flashInfo(p, `已保存到 output/${d.files[0]}`);
+    } else {
+      flashInfo(p, "已保存");
+    }
+    // 后端保存成功后已清理缓存侧 _f/_tf：本地同步失效标记，右键菜单立即降级
+    delete it.f;
+    delete it.tf;
+  } catch (e) {
+    alert(`保存失败：${e.message}`);
+  } finally {
+    savingGids.delete(it.gid);
+    render(p);
+  }
+}
+
+
+// 清理未引用缓存（仅整合节点）：先 dry-run 拿预计数量，确认后才真正删除；
+// 后端只删不被任何抽屉引用、且原图已保存或已失效的组，绝不碰 output。
+async function cleanupUnreferenced(p) {
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/image_cache/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry: true }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.ok) throw new Error(d?.error || String(r.status));
+    const count = Number(d.count) || 0;
+    if (!count) {
+      flashInfo(p, "没有可清理的缓存");
+      return;
+    }
+    const ok = window.confirm(
+      `预计清理 ${count} 组缓存（缩略图/预览/原图）。\n`
+      + "只清理未被任何抽屉引用，且原图已保存或已失效的组；不会删除 output 已保存文件。\n"
+      + "确定继续？");
+    if (!ok) return;
+    const r2 = await app.api.fetchApi("/comfy_0DAYE/image_cache/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry: false }),
+    });
+    const d2 = await r2.json().catch(() => ({}));
+    if (!r2.ok || !d2?.ok) throw new Error(d2?.error || String(r2.status));
+    flashInfo(p, `已清理 ${Number(d2.count) || 0} 组缓存`);
+    refreshItems(p.node);
+  } catch (e) {
+    alert(`清理失败：${e.message}`);
+  }
+}
+
+
 // 打开文件管理器并定位选中该缓存文件（优先全分辨率原图，无则降级为预览图）
 async function revealImage(it) {
   try {
@@ -467,6 +689,10 @@ function openContextMenu(p, ev, it) {
     // 原图已失效（如重启后轻量模式历史，temp 被官方清空）→ 降级存预览图
     addItem("保存图像", () => saveImage(p, it, "preview"));
   }
+  if (isSaveNode(p.node)) {
+    // 整合节点：与浏览器下载区分开——按节点保存设置写进 output（同像素只写一次）
+    addItem(it.sv ? "查看已保存位置" : "保存到输出目录", () => saveToOutput(p, it));
+  }
   addItem("打开图片路径", () => revealImage(it));
   document.body.appendChild(menu);
   ctxMenuEl = menu;
@@ -503,6 +729,26 @@ function applyRootH(p) {
 // —— 交互绑定 ——
 function bindEvents(node, p) {
   const st = p.state;
+  // 大图右上角「保存这张」（仅整合节点可见；已保存时只提示路径，不再请求）
+  if (p.saveBtn) {
+    p.saveBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    p.saveBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const it = st.items[st.index];
+      if (!it) return;
+      if (it.sv) {
+        flashInfo(p, `已保存：${it.sp || "（见清单记录）"}`);
+        return;
+      }
+      saveToOutput(p, it);
+    });
+  }
+  if (p.btnCleanup) {
+    p.btnCleanup.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      cleanupUnreferenced(p);
+    });
+  }
   // 大图区/缩略图右键 → 自定义菜单；其余区域（操作栏）拦截默认菜单避免打断操作
   p.stage.addEventListener("contextmenu", (ev) => {
     const it = st.items[st.index];
@@ -567,6 +813,13 @@ function keyOf(node) {
   const kw = node.widgets?.find((w) => w.name === "history_key");
   const n = kw ? Number(kw.value) : -1;
   return Number.isFinite(n) ? n : -1;
+}
+
+// 本节点历史上限（后端 history_max，默认 100；读不到就按默认值判断「已满」）
+function capOf(node) {
+  const kw = node?.widgets?.find((w) => w.name === "history_max");
+  const n = kw ? Number(kw.value) : NaN;
+  return Number.isFinite(n) && n >= 1 ? n : 100;
 }
 
 function autoAssignKey(node) {
@@ -669,7 +922,7 @@ app.registerExtension({
       try {
         const id = e.detail?.node ?? e.detail?.display_node;
         const n = app.graph?.getNodeById?.(id);
-        if (!n || (n.comfyClass !== NODE_NAME && n.type !== NODE_NAME)) return;
+        if (!n || (!NODE_NAMES.has(n.comfyClass) && !NODE_NAMES.has(n.type))) return;
         if (!e.detail?.output?.items) return; // 非本节点产出的 ui（如纯输入节点）
         refreshItems(n);
       } catch (_) {}
@@ -677,7 +930,7 @@ app.registerExtension({
   },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== NODE_NAME) return;
+    if (!NODE_NAMES.has(nodeData.name)) return;
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -687,10 +940,22 @@ app.registerExtension({
         autoAssignKey(this);
         applyAdvancedFallback(this); // advanced 折叠兜底（幂等）
         installCollapseFit(this); // Vue 折叠时高度收缩（幂等）
+        // 整合节点：save_to_disk 开关切换后即时刷新「自动保存：开」角标
+        if (isSaveNode(this)) {
+          const prevWC = this.onWidgetChanged;
+          this.onWidgetChanged = function (name) {
+            const rr = prevWC?.apply(this, arguments);
+            try {
+              if (name === "save_to_disk" && this._odIcp) render(this._odIcp);
+            } catch (_) {}
+            return rr;
+          };
+        }
         // 新建默认尺寸（新前端 onNodeCreated 时 size=[0,0]，延迟一帧设置）
+        const h = isSaveNode(this) ? DEFAULT_H_SAVE : DEFAULT_H;
         setTimeout(() => {
           if (this._odConfigured) return; // 工作流加载节点保留保存尺寸
-          try { this.setSize([DEFAULT_W, DEFAULT_H]); } catch (_) {}
+          try { this.setSize([DEFAULT_W, h]); } catch (_) {}
         }, 0);
       } catch (_) {}
       return r;
