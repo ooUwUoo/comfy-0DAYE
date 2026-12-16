@@ -170,8 +170,8 @@ def _norm_mode(v):
 
 
 def _valid_prefix(p):
-    """前缀安全校验：空串合法（原生根目录命名）；禁止绝对路径/盘符/UNC/`..` 段。
-    返回清洗后的前缀；空串表示空前缀；非法返回 None。核心 get_save_image_path 还有
+    """前缀安全校验：空串合法（由调用方归一化为 DEFAULT_PREFIX）；禁止绝对路径/盘符/UNC/`..` 段。
+    返回清洗后的前缀（空串表示用户留空）；非法返回 None。核心 get_save_image_path 还有
     is_within_directory 兜底，这里只是不给它送坏输入。"""
     if not isinstance(p, str):
         return None
@@ -194,7 +194,7 @@ def sanitize_prefix_path(prefix):
     - Windows 非法字符 `<>:"/\\|?*` 与控制字符替换为 `-`；
     - 每段去首尾空格与点（Windows 会静默吞掉结尾点/空格）；
     - 单段 ≤80 字符、子目录 ≤4 层、整体前缀 ≤150 字符，避免超长路径落盘失败；
-    - 清洗后为空 → 返回空串（空前缀合法：落 output 根目录，由核心计数生成 `_00001_` 命名）。
+    - 清洗后为空 → 回落 DEFAULT_PREFIX（ComfyUI），与留空/缺省行为一致。
     `%batch_num%` 的 `%` 不属非法字符，保留给后续替换。
     """
     segs = []
@@ -211,19 +211,20 @@ def sanitize_prefix_path(prefix):
             break
     out = "/".join(segs)[:_PREFIX_MAX].rstrip(" .")
     if not out or out.endswith("/"):
-        return ""
+        return DEFAULT_PREFIX
     return out
 
 
 def _norm_prefix(v):
-    """前缀归一化：空串/缺省 = 空前缀（合法，落 output 根目录）；非法路径返回 None 由调用方拒绝。"""
+    """前缀归一化：留空/纯空白 = 官方默认 ComfyUI；非法路径返回 None 由调用方拒绝。"""
     if not isinstance(v, str):
         v = "" if v is None else str(v)
-    return _valid_prefix(v)
+    p = _valid_prefix(v)
+    return DEFAULT_PREFIX if p == "" else p
 
 
 def normalize_cfg(data):
-    """一键保存请求 → 内部配置。缺省 prefix 用默认值 ComfyUI；空串仍是合法的空前缀；
+    """一键保存请求 → 内部配置。缺省或留空 prefix 一律归一化为默认值 ComfyUI；
     prefix=None 表示非法路径。"""
     d = data if isinstance(data, dict) else {}
     return {
@@ -324,31 +325,6 @@ def _params_for_save(raw_params, info, cfg):
     return params
 
 
-def _next_native_counter(folder):
-    """空前缀的文件名是 `_00001_.png` 形式；核心对空串会 normpath 成 "."（得到 "._00001_"），
-    所以这里按同样的 5 位计数规则自行扫描 output 根目录，保证不覆盖已有文件。"""
-    best = 0
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return 1
-    for name in names:
-        if not name.startswith("_"):
-            continue
-        digits = name[1:].split("_")[0]
-        if digits.isdigit():
-            best = max(best, int(digits))
-    return best + 1
-
-
-def _resolve_save_path(prefix, output_dir, width, height):
-    """统一取保存路径：空前缀落 output 根目录并按 `_00001_` 原生命名；
-    非空前缀完全交给核心 get_save_image_path（子目录/占位符/计数/越界防护）。"""
-    if not prefix:
-        return output_dir, "", _next_native_counter(output_dir), "", ""
-    return folder_paths.get_save_image_path(prefix, output_dir, width, height)
-
-
 def save_cached_gid(gid, data):
     """一键保存：把缓存组 gid 的全分辨率原图按 data（节点当前 widget 值）写进 output。
 
@@ -382,10 +358,11 @@ def _save_cached_gid_locked(gid, cfg):
         pil = pil.convert("RGB")
     width, height = pil.size
     info = _info_for_prefix(group, cfg, meta_prompt, width, height)
-    # 占位符展开后再清洗非法字符/长度/层级，确保落盘可用
+    # 占位符展开后再清洗非法字符/长度/层级；清洗为空回落 ComfyUI
     prefix = sanitize_prefix_path(_apply_filename_placeholders(cfg["prefix"], info))
     output_dir = folder_paths.get_output_directory()
-    folder, filename, counter, _subfolder, _ = _resolve_save_path(
+    # 所有前缀统一走核心：子目录/占位符/5 位计数/越界防护全部复用官方实现
+    folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
         prefix, output_dir, width, height)
     # 一键保存没有批次上下文：%batch_num% 按 0 处理（tooltip 已说明）
     base = filename.replace("%batch_num%", "0") + f"_{counter:05}_"
@@ -438,7 +415,7 @@ def _auto_save_batch(images, per_image, expanded_prefix, *,
     """逐张自动落盘；同名计数走 get_save_image_path，已保存像素直接跳过。"""
     output_dir = folder_paths.get_output_directory()
     width, height = int(images[0].shape[1]), int(images[0].shape[0])
-    folder, filename, counter, _subfolder, _ = _resolve_save_path(
+    folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
         expanded_prefix, output_dir, width, height)
     extra_pnginfo = meta_extra if meta_extra else None
     written = []
@@ -511,7 +488,7 @@ class ImageCacheSave(io.ComfyNode):
                     default=DEFAULT_PREFIX,
                     tooltip=(
                         "文件名前缀，默认 ComfyUI（与官方 SaveImage 一致，直接写 output 根目录，"
-                        "如 ComfyUI_00001_.png，不建子目录）；留空同样落根目录、按 _00001_.png 命名；"
+                        "如 ComfyUI_00001_.png，不建子目录）；留空或清洗后为空同样按 ComfyUI 处理；"
                         "可含子目录；支持官方 "
                         "%date:yyyy-MM-dd%、%batch_num%，"
                         "本节点另支持 %seed% %steps% %cfg% %sampler% %scheduler% %denoise% "

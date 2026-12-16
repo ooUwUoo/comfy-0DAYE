@@ -21,7 +21,7 @@ Core inputs (visible on the node):
 | Input | Default | Description |
 |---|---|---|
 | `images` | — | Images to preview/save, batch supported; cached one by one and written on demand |
-| `filename_prefix` | `ComfyUI` | Filename prefix, default `ComfyUI` (same as the official SaveImage: written directly to the `output/` root as e.g. `ComfyUI_00001_.png`, no subfolder); **an empty value is still valid**, also writing to the root with names like `_00001_.png`; subfolders and placeholders are supported too (see below). The path-label panel (recent / my templates / labels) sits below it |
+| `filename_prefix` | `ComfyUI` | Filename prefix, default `ComfyUI` (same as the official SaveImage: written directly to the `output/` root as e.g. `ComfyUI_00001_.png`, no subfolder); **an empty or whitespace-only value is treated as `ComfyUI`**; subfolders and placeholders are supported too (see below). The path-label panel (recent / my templates / labels) sits below it |
 | `save_to_disk` | **off** | Auto-save master switch: off = only the preview cache is written; on = every image is also written to `output/` with the settings below (one write per unique pixel) |
 | `save_png` | on | Main PNG (lossless; the only format that can embed a full ComfyUI workflow) |
 | `extra_format` | `JPEG` | Sidecar format: `不保存` (none) / `JPEG` / `WEBP`, at most two formats per image |
@@ -131,7 +131,7 @@ Supports the official `%date:yyyy-MM-dd%` and `%batch_num%`, plus the plugin ext
 
 - One-click save expands placeholders from **that image's own metadata snapshot** (saving an older image after editing the prefix still uses the seed/model captured at run time).
 - `%batch_num%` becomes `0` for manual saves; `%date%` expands at **click time**.
-- Expanded values are sanitized: Windows-illegal characters `<>:"/\|?*` and control characters become `-`, leading/trailing spaces and dots are stripped; each segment is capped at 80 characters, subfolders at 4 levels and the whole prefix at 150 characters; if the result is empty the prefix stays empty (output root, names like `_00001_.png`).
+- Expanded values are sanitized: Windows-illegal characters `<>:"/\|?*` and control characters become `-`, leading/trailing spaces and dots are stripped; each segment is capped at 80 characters, subfolders at 4 levels and the whole prefix at 150 characters; if the result is empty it falls back to the default `ComfyUI` prefix.
 - Auto-save and one-click save use the same rules.
 
 ## Storage
@@ -143,7 +143,7 @@ ComfyUI/user/0DAYE/
 └── image_cache_saved.json           # saved ledger (pixel hash → output-relative paths), max 5000
 ```
 
-Saved images live under `ComfyUI/output/`: the default `ComfyUI` prefix writes directly to the root (e.g. `ComfyUI_00001_.png`), an empty prefix also writes to the root with names like `_00001_.png`, and a prefix with subfolders writes into those subfolders. Files are permanent and appear in the Assets panel. Lightweight-mode originals live in `ComfyUI/temp/0DAYE_image_cache/` and are wiped on restart.
+Saved images live under `ComfyUI/output/`: the default `ComfyUI` prefix writes directly to the root (e.g. `ComfyUI_00001_.png`), an empty prefix is treated as `ComfyUI`, and a prefix with subfolders writes into those subfolders. Files are permanent and appear in the Assets panel. Lightweight-mode originals live in `ComfyUI/temp/0DAYE_image_cache/` and are wiped on restart.
 
 ## Renderer compatibility
 
