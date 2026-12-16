@@ -901,9 +901,10 @@ def clear_drawer(key):
 
 def preview_source(gid, info=None):
     """该组「大图」的可用源：_p → output 里 po 指向的已存文件 → 全分辨率 _f/_tf。
-    自动保存的组没有 _p；存过 PNG 的手动组 _p 也会被回收（见 drop_preview_by_px），
-    大图就靠 output 那份文件。都没有返回 None（前端据此打失效角标、面板据此统计可清理
-    条目）——绝不用 _t 缩略图顶替大图。"""
+    自动保存的组没有 _p；存过任一格式的手动组 _p 也会被回收（见 reclaim_previews_by_px），
+    大图就靠 output 那份文件。**已登记 po 的组不再回退 _f/_tf**：output 文件被删就如实
+    返回 None（前端打失效角标、面板统计可清理条目），绝不用 _t 缩略图或 _f 顶替大图。
+    都没有返回 None。"""
     if not isinstance(gid, str) or not _VALID_GID.match(gid):
         return None
     if info is None:
@@ -918,9 +919,10 @@ def preview_source(gid, info=None):
     cand = saved_abs_path(po) if po else None
     if cand and os.path.isfile(cand):
         return cand
-    if info.get("np"):
-        # 只开 JPG/WEBP 自动保存的组：大图源就是 output 里那份已存文件。
-        # 它不在了就如实标失效（不拿 _f 顶替，否则用户永远看不到“源缺失”状态）。
+    if po or info.get("np"):
+        # 已登记 po（存过任一格式后已回收 _p 的组）或 np 组（自动保存开着不写 _p）：
+        # 大图源就是 output 里那份。它不在了就如实标失效——不拿 _f/_tf/_t 顶替，
+        # 否则用户永远看不到“源缺失”（自动保存失败时由兜底逻辑补写 _p 并清 np）。
         return None
     full = _group_path(gid, info.get("e", "jpg"), "full")
     if os.path.isfile(full):
@@ -948,12 +950,25 @@ def saved_source(gid, fmts=("png", "jpg", "webp")):
     return None
 
 
-def drop_preview_by_px(px, src_rel):
-    """该像素已成功存过 PNG（output 里那份确实在）→ 回收同像素所有组的 _p 大图，
-    只留 _t 缩略图；索引登记 po 指向 output 那份 PNG（大图/下载改读它，不重算原图）。
-    与 drop_full_by_px 同一跨组口径；只删这些组自己的缓存文件，绝不碰 output。
-    返回删掉 _p 的组数（异常只打日志，不影响已完成的保存）。"""
-    if not px or not src_rel:
+def reclaim_previews_by_px(px):
+    """该像素已成功存过任一格式（PNG/JPG/WEBP）→ 回收同像素所有组的 _p 大图，
+    只保留 _t 缩略图；索引登记 po 指向 output 里的首选文件（png → jpg → webp），
+    大图/下载改读它（不重算原图）。与 drop_full_by_px 同一跨组口径；只删这些组自己的
+    缓存文件，绝不碰 output。没有可用的 output 文件时直接返回 0（不误删）。
+    异常只打日志，不影响已完成的保存。返回回收的组数。"""
+    if not px:
+        return 0
+    have = saved_formats(px)  # 已按「文件确实还在」剪枝
+    src_rel = None
+    for fmt in ("png", "jpg", "webp"):
+        for rel in have.get(fmt) or []:
+            path = saved_abs_path(rel)
+            if path and os.path.isfile(path):
+                src_rel = rel
+                break
+        if src_rel:
+            break
+    if not src_rel:
         return 0
     touched = 0
     with _LOCK:
@@ -962,7 +977,7 @@ def drop_preview_by_px(px, src_rel):
             info = _INDEX["groups"].get(gid)
             if not info:
                 continue
-            info["po"] = src_rel   # 大图/下载源：output 里那份已存 PNG
+            info["po"] = src_rel   # 大图/下载源：output 里那份已存文件
             info.pop("p", None)    # 索引里若残留 _p 标记一并清掉
             path = _group_path(gid, info.get("e", "jpg"), "preview")
             if os.path.isfile(path):

@@ -44,7 +44,7 @@ try:
         cache_image_batch,
         drawer_items,
         drop_full_by_px,
-        drop_preview_by_px,
+        reclaim_previews_by_px,
         group_file,
         group_info,
         is_saved_png,
@@ -75,7 +75,7 @@ except ImportError:  # pragma: no cover - 测试环境无包上下文时回退�
         cache_image_batch,
         drawer_items,
         drop_full_by_px,
-        drop_preview_by_px,
+        reclaim_previews_by_px,
         group_file,
         group_info,
         is_saved_png,
@@ -418,14 +418,12 @@ def _finish_record(px, gid, folder, files, output_dir):
                 refresh_preview_output(gid)
             except Exception as e:
                 print(f"[ImageCacheSave] 警告：登记大图源失败（大图将回退缓存原图）：{e}")
-        # 存过 PNG 后缓存侧只留缩略图：回收同像素所有组的 _p 大图，大图/下载改读 output
-        # （files 是裸文件名，rel 才是含子目录的 output 相对路径——这里必须用 rel）
-        png_rel = next((f for f in rel if str(f).lower().endswith(".png")), None)
+        # 存过任一格式后缓存侧只留缩略图：回收同像素所有组的 _p 大图，
+        # 大图/下载改读 output 里那份已存文件（png → jpg → webp 优先）。
+        # rel 是含子目录的 output 相对路径，reclaim 内部再确认文件真实存在才动手。
         try:
-            if png_rel:
-                p = saved_abs_path(png_rel)
-                if p and os.path.isfile(p):
-                    drop_preview_by_px(px, png_rel)
+            if rel:
+                reclaim_previews_by_px(px)
         except Exception as e:
             print(f"[ImageCacheSave] 警告：回收缓存预览图失败（不影响已保存文件）：{e}")
     if is_saved_png(px):
