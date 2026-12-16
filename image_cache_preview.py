@@ -649,7 +649,7 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
              两种模式都经 shared_temp_store 内容寻址：命中时在各自命名路径上硬链接落地
              （零拷贝，磁盘只占一份；与 ImageCompare 共享同一份索引）。两者右键都能
              「保存 PNG 原图 / 保存 JPG」。
-    store_preview=False（只开 JPG/WEBP 自动保存）：不写 _p，只留 _t；info 带 "np"，
+    store_preview=False（自动保存开着时）：不写 _p，只留 _t；info 带 "np"，
     大图源改由 output 里已存的那份文件提供（见 po，由 refresh_preview_output 登记）。"""
     try:
         u8 = _to_u8(t)
@@ -739,6 +739,49 @@ def store_full_for_gid(gid, t, prompt=None, extra_pnginfo=None, parameters=""):
         info = _INDEX["groups"].get(gid)
         if info is not None:
             info["f"] = 1
+            _save_index()
+    return True
+
+
+def store_preview_for_gid(gid, t, parameters=""):
+    """给已存在的组补写大图 _p（自动保存没产出可读 output 文件时的兜底），并清掉 np/po
+    标记（有 _p 后大图不再依赖 output）。已有 _p 直接返回 True；失败只告警返回 False。"""
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        return False
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        if not info:
+            return False
+        ext = info.get("e", "jpg")
+        path = _group_path(gid, ext, "preview")
+        if os.path.isfile(path):
+            if info.pop("np", None) is not None:
+                info.pop("po", None)
+                _save_index()
+            return True
+    try:
+        u8 = _to_u8(t)
+        pil = _pil_of_u8(u8)
+        prev = _fit(pil, PREVIEW_MAX_SIDE)
+        if ext == "png":
+            pi = PngInfo()
+            if not args.disable_metadata and parameters:
+                pi.add_text("parameters", parameters)
+            prev.save(path, "PNG", pnginfo=pi)
+        else:
+            exif = _jpeg_exif(parameters)
+            kw = {"quality": JPEG_QUALITY}
+            if exif is not None:
+                kw["exif"] = exif
+            prev.save(path, "JPEG", **kw)
+    except Exception as e:
+        print(f"[ImageCache] 警告：补写缓存大图失败（该条目将标记为失效）：{e}")
+        return False
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        if info is not None:
+            info.pop("np", None)
+            info.pop("po", None)
             _save_index()
     return True
 

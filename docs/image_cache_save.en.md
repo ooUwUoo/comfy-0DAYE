@@ -67,7 +67,7 @@ The node is registered as an output node: **it runs and archives even when its o
 └───────────────────────────────┘
 ```
 
-Paging, previous/next-image and clear behave exactly like **Image Cache Preview** (thumbnails per page adapt to node width; new images show the newest first). The main preview normally loads the 1024px preview (`_p`) and **never depends on the full-resolution original**; with JPG/WEBP-only auto-save no `_p` is written at all and the main view reads the saved file in `output/` instead. So neither a cleaned original nor a missing `_p` leaves a blank preview.
+Paging, previous/next-image and clear behave exactly like **Image Cache Preview** (thumbnails per page adapt to node width; new images show the newest first). The main preview normally loads the 1024px preview (`_p`) and **never depends on the full-resolution original**; while auto-save is on (whatever formats are selected) no `_p` is written at all and the main view reads the saved file in `output/` instead. So neither a cleaned original nor a missing `_p` leaves a blank preview.
 
 If that `output/` file is deleted manually, the entry is **kept** and greyed out as **Invalid** with an explicit message on click; the **Clean invalid (N)** action removes such entries (and their thumbnails) after confirmation — never silently.
 
@@ -101,7 +101,7 @@ Saving uses the node configuration **at click time**: prefix/subfolder, placehol
 - On: after caching, every image is written to `output/` and shares the same dedup ledger as one-click save. An **Auto-save: on** chip stays visible on the panel so a run cannot silently fill the disk.
 - If `save_png` is off and `extra_format` is `不保存` (none), auto-save is skipped with a warning.
 - **With PNG auto-save on, no full-resolution original is cached** (PNG goes straight to `output/`), saving a whole copy of disk; if that write fails the `_f` original is written back to the cache so other formats can still be added later.
-- **With JPG/WEBP-only auto-save, no cached preview `_p` is written** (only the thumbnail `_t`), and the main view / right-click downloads read the saved file in `output/` (cached original first, `output/` as fallback). `_f` is still kept for a later PNG.
+- **Whenever auto-save is on (any format), no cached preview `_p` is written** — only the thumbnail `_t` — and the main view / right-click downloads read the saved file in `output/` (cached original first, `output/` as fallback). If no readable output file was produced, `_p` is written back so the panel never shows a dead entry. JPG/WEBP-only saves still keep `_f` for a later PNG.
 - Auto-saves use the same "PNG already saved" rule for cleaning the cached original; later runs skip formats that already exist.
 
 ## Capacity: `history_max` and the image pool

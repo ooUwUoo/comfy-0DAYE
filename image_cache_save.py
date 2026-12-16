@@ -14,8 +14,9 @@
      判重口径 = 像素 + 格式：同一张图先只存 JPG、之后再补存 PNG 不会互相覆盖；
   ④ 只有「该像素已存过 PNG」时才删缓存侧全分辨率原图 _f（含同像素的所有组）；
      只存了 JPG/WEBP 时原图必须保留，等以后补 PNG。save_to_disk 且 save_png 同时
-     打开时缓存侧一开始就不写 _f（PNG 直接落 output，省一份磁盘）；自动保存 PNG
-     失败会把 _f 补写回缓存，保证之后仍能补存其它格式。_p/_t 与抽屉条目保留，
+     打开时缓存侧一开始就不写 _f（PNG 直接落 output）；只要自动保存开着就不写大图
+     _p（大图源用 output 里那份）。自动保存没产出可读 output 文件时会把 _f / _p
+     补写回缓存，保证之后仍能补存与正常预览。_p/_t 与抽屉条目保留，
      output 已保存文件绝不动（见 image_cache_preview.drop_full_by_px）。
 
 与旧节点的关系：
@@ -47,12 +48,14 @@ try:
         group_info,
         is_saved_png,
         mark_saved,
+        preview_source,
         refresh_preview_output,
         retry_saved_full_cleanup,
         saved_abs_path,
         saved_files,
         saved_formats,
         store_full_for_gid,
+        store_preview_for_gid,
     )
     from .save_image_metadata import (
         _apply_filename_placeholders,
@@ -75,12 +78,14 @@ except ImportError:  # pragma: no cover - 测试环境无包上下文时回退�
         group_info,
         is_saved_png,
         mark_saved,
+        preview_source,
         refresh_preview_output,
         retry_saved_full_cleanup,
         saved_abs_path,
         saved_files,
         saved_formats,
         store_full_for_gid,
+        store_preview_for_gid,
     )
     from save_image_metadata import (
         _apply_filename_placeholders,
@@ -808,13 +813,14 @@ class ImageCacheSave(io.ComfyNode):
             snap_info["positive"] = _sanitize_text(str(info.get("positive") or ""))
 
         # 自动保存时缓存侧只留必需的东西：
-        #   · 开 PNG 自动保存 → 不写全分辨率原图 _f（PNG 直接落 output），_p 照写；
-        #   · 只开 JPG/WEBP   → 不写大图 _p（大图源用 output 里那份），_f 照写（之后要补 PNG）。
+        #   · 开 PNG 自动保存 → 不写全分辨率原图 _f（PNG 直接落 output）；
+        #   · 只要自动保存开着（任一格式）→ 不写大图 _p，只留缩略图 _t，
+        #     大图源用 output 里那份已存文件（np/po + 失效标记）。
         # 手动保存（save_to_disk 关）行为完全不变：_p + _f 都写。
         extra = _norm_extra(extra_format)
         auto_on = bool(save_to_disk) and (bool(save_png) or extra is not None)
         skip_cache_full = bool(save_to_disk) and bool(save_png)
-        skip_cache_preview = auto_on and not bool(save_png)
+        skip_cache_preview = auto_on
         per_image, _items = cache_image_batch(
             images, history_key, history_max,
             bool(store_full_image) and not skip_cache_full,
@@ -848,6 +854,16 @@ class ImageCacheSave(io.ComfyNode):
                             cache_prompt, cache_extra, params)
                     except Exception as e:
                         print(f"[ImageCacheSave] 警告：补写缓存原图失败（补存其它格式需重新生成）：{e}")
+                # 兜底：自动保存没产出可读的 output 文件（写盘失败/被外部删）→ 补写大图 _p，
+                # 否则 np 组既没有 _p 又没有 po，面板只剩一个失效条目
+                for batch_number, (gid, _px) in enumerate(per_image):
+                    if not gid:
+                        continue
+                    try:
+                        if preview_source(gid) is None:
+                            store_preview_for_gid(gid, images[batch_number], params)
+                    except Exception as e:
+                        print(f"[ImageCacheSave] 警告：补写缓存大图失败（该条目将标记为失效）：{e}")
         # 自动保存可能刚清掉 _f / 写入已保存账 → 重新取一次面板清单（f/sv 才是最新）
         items = drawer_items(history_key)
         return io.NodeOutput(images, params,
