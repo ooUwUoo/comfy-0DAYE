@@ -75,6 +75,7 @@ function applyAdvancedFallback(node) {
     for (const name of ADV_WIDGETS) {
         const w = findWidget(node, name);
         if (!w) continue;
+        if (node._odTabHidden?.has(w)) continue; // 分页隐藏优先，别把隐藏控件重新点亮
         if (w.options) w.options.advanced = true;
         const vis = w._visibility ?? w.visibility;
         if (vis?.surfaces) {
@@ -990,6 +991,7 @@ function attachPrefixHelper(node) {
     }
 
     function setPanelHeight(h) {
+        if (s._hidden) return; // 分页隐藏时不参与尺寸调整
         const delta = h - s.h;
         if (!delta) return;
         s.h = h;
@@ -1006,10 +1008,42 @@ function attachPrefixHelper(node) {
     s.refreshBar = refreshBar;
     s.applyRoot = applyPxRootH;
     s.nudge = nudgeLayout;
+    // 分页隐藏（由 image_cache.js 的标签条调用）：只切 display / 可见性 / 布局高，不 setSize。
+    // 记录原始三面值，恢复时原样写回（panel 面保持 never，属性面板不出现空白项）。
+    s._hidden = false;
+    s._visOrig = null;
+    s.setHidden = (hidden) => {
+        const h = !!hidden;
+        s._hidden = h;
+        const w = s.widget;
+        if (w) {
+            const vis = w._visibility || (w._visibility = {});
+            vis.surfaces = vis.surfaces || {};
+            if (!s._visOrig) {
+                s._visOrig = {
+                    canvas: vis.surfaces.canvas ?? "shown",
+                    vueNode: vis.surfaces.vueNode ?? "shown",
+                    panel: vis.surfaces.panel ?? "shown",
+                };
+            }
+            if (h) {
+                vis.surfaces.canvas = "never";
+                vis.surfaces.vueNode = "never";
+                vis.surfaces.panel = "never";
+            } else {
+                Object.assign(vis.surfaces, s._visOrig);
+            }
+        }
+        s.root.style.display = h ? "none" : "";
+        applyPxRootH();
+        if (!isVueNodes() && !h) nudgeLayout(); // 隐藏时不动布局，避免 arrange 顺带改节点高度
+        node.graph?.setDirtyCanvas?.(true, true);
+    };
 
     toggle.addEventListener("mousedown", stop);
     toggle.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        if (s._hidden) { ev.preventDefault(); return; } // 分页隐藏时禁止折叠按钮改尺寸
         s.expanded = !s.expanded;
         node.properties = node.properties || {};
         node.properties.odPxExpand = s.expanded;
@@ -1075,7 +1109,7 @@ function attachPrefixHelper(node) {
         // 属性面板里不列这块空白条目（前端原生选项：setWidgetHiddenInPanel → surfaces.panel='never'，
         // 只关 panel 面，画布照常可见；注意别用 options.hidden，那是三面全关）。
         hideInPanel: true,
-        getMinHeight: () => s.h,
+        getMinHeight: () => (s._hidden ? 0 : s.h),
         // margin:0 是必需的：旧引擎元素高 = computedHeight - margin*2（默认 margin=10 会白吃 20px，
         // 折叠态只剩 36px → 两个下拉整行看不见）。左右留白由 .od-px 的 margin:0 10px 承担。
         margin: 0,
@@ -1103,7 +1137,7 @@ function attachPrefixHelper(node) {
         get() {
             return isVueNodes()
                 ? null
-                : () => ({ minHeight: s.h, maxHeight: s.h, minWidth: 1 });
+                : () => ({ minHeight: s._hidden ? 0 : s.h, maxHeight: s._hidden ? 0 : s.h, minWidth: 1 });
         },
         set() {},  // 本插件独占该 widget 实例，吞掉外部赋值
     });
@@ -1113,11 +1147,12 @@ function attachPrefixHelper(node) {
     Object.defineProperty(widget, "computeSize", {
         configurable: true,
         get() {
-            return isVueNodes() ? (w) => [w ?? 1, s.h] : undefined;
+            return isVueNodes() ? (w) => [w ?? 1, s._hidden ? 0 : s.h] : undefined;
         },
         set() {},
     });
     s.widget = widget;
+    s.setHidden(s._hidden); // 若当前页本应隐藏（标签条先创建），挂载后立即套用
 
     // 挪到 filename_prefix 正下方（serialize:false 不占 widgets_values 槽位，不影响索引对齐）
     const arr = node.widgets || [];
@@ -1135,6 +1170,8 @@ function attachPrefixHelper(node) {
     refreshPrefixPanel(node);
     nudgeLayout(1);         // 新建：下一拍推一次旧引擎布局（此时 node.size 可能还是 [0,0]）
     nudgeLayout(60);        // 宽高修正（onNodeCreated 里的 setTimeout）落定后再补一击
+    // 前缀面板可能晚于标签条挂载：按当前页再同步一次显隐（不 setSize）
+    try { node._odTabs?.syncPanels?.(); } catch (_) {}
     loadPrefixState().then(() => {
         // 标签顺序以服务端为准（空/失败则在 catch 里用本地镜像兜底），返回后刷新下拉计数
         refreshBar();

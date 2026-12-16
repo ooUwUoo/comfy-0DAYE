@@ -6,7 +6,30 @@
     "display_name": "文本缓存"
   },
   "SaveImageMetadata": {
-    "display_name": "保存图像元数据"
+    "display_name": "保存图像元数据",
+    "inputs": {
+      "images": { "name": "图像" },
+      "filename_prefix": { "name": "文件名前缀" },
+      "save_png": { "name": "保存 PNG" },
+      "extra_format": { "name": "附加格式" },
+      "quality": { "name": "画质" },
+      "mode": { "name": "模式" },
+      "embed_parameters": { "name": "嵌入参数" },
+      "embed_lora": { "name": "嵌入 LoRA" },
+      "embed_workflow": { "name": "嵌入工作流" },
+      "save_workflow_json": { "name": "保存工作流 JSON" },
+      "sanitize": { "name": "脱敏" },
+      "positive_node_id": { "name": "正向提示词节点 ID" },
+      "negative_node_id": { "name": "负向提示词节点 ID" },
+      "sampler_node_id": { "name": "采样器节点 ID" },
+      "seed_override": { "name": "Seed 覆盖" },
+      "steps_override": { "name": "步数覆盖" },
+      "model_node_id": { "name": "模型节点 ID" },
+      "lora_node_id": { "name": "LoRA 节点 ID" },
+      "lora_override": { "name": "LoRA 覆盖" },
+      "positive_text": { "name": "正向提示词（文本）" },
+      "negative_text": { "name": "负向提示词（文本）" }
+    }
   },
   "0DAYE_ImageCompare": {
     "display_name": "图像对比"
@@ -15,9 +38,42 @@
     "display_name": "图像缩放"
   },
   "0DAYE_ImageCachePreview": {
-    "display_name": "图像缓存预览"
+    "display_name": "图像缓存预览",
+    "inputs": {
+      "image": { "name": "图像" },
+      "history_key": { "name": "历史键" },
+      "history_max": { "name": "历史上限" },
+      "store_full_image": { "name": "缓存原图" }
+    }
   },
   "0DAYE_ImageCacheSave": {
-    "display_name": "图像缓存预览 + 保存"
+    "display_name": "图像缓存预览 + 保存",
+    "inputs": {
+      "images": { "name": "图像" },
+      "filename_prefix": { "name": "文件名前缀" },
+      "save_to_disk": { "name": "自动保存到输出目录" },
+      "save_png": { "name": "保存 PNG" },
+      "extra_format": { "name": "附加格式" },
+      "quality": { "name": "画质" },
+      "mode": { "name": "模式" },
+      "embed_parameters": { "name": "嵌入参数" },
+      "embed_lora": { "name": "嵌入 LoRA" },
+      "embed_workflow": { "name": "嵌入工作流" },
+      "save_workflow_json": { "name": "保存工作流 JSON" },
+      "sanitize": { "name": "脱敏" },
+      "positive_node_id": { "name": "正向提示词节点 ID" },
+      "negative_node_id": { "name": "负向提示词节点 ID" },
+      "sampler_node_id": { "name": "采样器节点 ID" },
+      "seed_override": { "name": "Seed 覆盖" },
+      "steps_override": { "name": "步数覆盖" },
+      "model_node_id": { "name": "模型节点 ID" },
+      "lora_node_id": { "name": "LoRA 节点 ID" },
+      "lora_override": { "name": "LoRA 覆盖" },
+      "positive_text": { "name": "正向提示词（文本）" },
+      "negative_text": { "name": "负向提示词（文本）" },
+      "history_key": { "name": "历史键" },
+      "history_max": { "name": "历史上限" },
+      "store_full_image": { "name": "缓存原图" }
+    }
   }
 }

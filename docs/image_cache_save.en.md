@@ -69,6 +69,8 @@ The node is registered as an output node: **it runs and archives even when its o
 
 Paging, previous/next-image and clear behave exactly like **Image Cache Preview** (thumbnails per page adapt to node width; new images show the newest first). The main preview always loads the 1024px preview (`_p`) and **never depends on the full-resolution original**, so cleaning the original after a save never leaves a blank preview.
 
+The node has two tabs, **Preview** and **Save settings**: the preview tab holds the panel and cache options, the save tab holds the filename prefix (with its helper) and save parameters. The preview tab is the default and the active tab is remembered with the workflow. Both Nodes 2.0 and the classic canvas are supported, and the preview image stretches with the node height.
+
 ## One-click save
 
 Three entry points, acting on the current main image or the right-clicked thumbnail:

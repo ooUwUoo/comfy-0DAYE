@@ -34,6 +34,8 @@ from .image_cache_preview import (
     full_to_jpg as _image_cache_full_to_jpg,
     group_file as _image_cache_group_file,
     reveal_group as _image_cache_reveal_group,
+    reveal_saved as _image_cache_reveal_saved,
+    saved_abs_path as _image_cache_saved_abs,
 )
 from .image_cache_save import ImageCacheSave, save_cached_gid as _image_cache_save_gid
 
@@ -651,6 +653,32 @@ async def _image_cache_reveal_route(request):
             raise web.HTTPNotFound()
         return web.json_response({"ok": False, "error": info}, status=500)
     return web.json_response({"ok": True})
+
+
+# 图像缓存预览 + 保存：在文件管理器中定位「已保存到 output」的文件。
+# 请求体 = {path: 账内相对 output 的路径}；服务端只接受相对路径并做 output 目录 containment 校验。
+# 文件不存在返回 not_found（前端提示并允许重新保存）；无法调起文件管理器时返回 reveal_failed + 绝对路径，
+# 前端回退为复制路径到剪贴板（远程访问场景）。
+@PromptServer.instance.routes.post("/comfy_0DAYE/image_cache/reveal_saved")
+async def _image_cache_reveal_saved_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    rel = (data or {}).get("path") if isinstance(data, dict) else None
+    try:
+        ok, info = await asyncio.to_thread(_image_cache_reveal_saved, rel)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    if ok:
+        return web.json_response({"ok": True, "path": info})
+    if info == "invalid_path":
+        return web.json_response({"ok": False, "error": "invalid_path"}, status=400)
+    path = await asyncio.to_thread(_image_cache_saved_abs, rel)
+    return web.json_response(
+        {"ok": False, "error": info, "path": path or ""},
+        status=404 if info == "not_found" else 500,
+    )
 
 
 # 图像缓存预览 + 保存：一键把某张缓存图按节点当前保存配置写进 output。

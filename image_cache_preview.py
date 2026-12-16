@@ -771,23 +771,20 @@ def _win_reveal(path):
             ole32.CoUninitialize()
 
 
-def reveal_group(gid, kind):
-    """在系统文件管理器中定位并选中某组缓存文件（右键菜单「打开图片路径」）。
-    复用 group_file 的 gid 校验与存在性检查，路径必在缓存目录内，无穿越风险。
-    返回 (ok, error_or_path)。"""
-    path = group_file(gid, kind)
-    if not path:
-        return False, "not_found"
+def _reveal_path(path):
+    """调起系统文件管理器并定位/选中文件。返回 None=成功，否则错误字符串。
+    非 Windows：macOS 用 open -R，其它平台退化为打开所在目录。"""
     if os.name == "nt":
         err = _win_reveal(path)
-        if err is not None:
-            # Shell API 失败 → 回退命令行（字符串形式传参，等同 Win+R 里输入的写法）
-            try:
-                import subprocess
-                subprocess.Popen('explorer /select,"{}"'.format(path))
-            except Exception as e:
-                return False, f"{err}; {e}"
-        return True, path
+        if err is None:
+            return None
+        # Shell API 失败 → 回退命令行（字符串形式传参，等同 Win+R 里输入的写法）
+        try:
+            import subprocess
+            subprocess.Popen('explorer /select,"{}"'.format(path))
+            return None
+        except Exception as e:
+            return f"{err}; {e}"
     try:
         import subprocess
         import sys
@@ -796,7 +793,64 @@ def reveal_group(gid, kind):
         else:  # Linux 等：没有通用「选中文件」，退化为打开所在目录
             subprocess.run(["xdg-open", os.path.dirname(path)], timeout=10, check=True)
     except Exception as e:
-        return False, str(e)
+        return str(e)
+    return None
+
+
+def reveal_group(gid, kind):
+    """在系统文件管理器中定位并选中某组缓存文件（右键菜单「打开图片路径」）。
+    复用 group_file 的 gid 校验与存在性检查，路径必在缓存目录内，无穿越风险。
+    返回 (ok, error_or_path)。"""
+    path = group_file(gid, kind)
+    if not path:
+        return False, "not_found"
+    err = _reveal_path(path)
+    if err is not None:
+        return False, err
+    return True, path
+
+
+def saved_abs_path(rel):
+    """已保存账里的相对 output 路径 → output 内绝对路径。
+    非法（绝对路径/盘符/`..`/空）或越界（不在 output 内）返回 None。"""
+    if not isinstance(rel, str):
+        return None
+    rel = rel.strip().replace("\\", "/")
+    if not rel or len(rel) > 512 or "\x00" in rel:
+        return None
+    if os.path.isabs(rel) or rel.startswith("/"):
+        return None
+    if len(rel) >= 2 and rel[1] == ":":
+        return None
+    parts = [seg for seg in rel.split("/") if seg]
+    if not parts or any(seg == ".." for seg in parts):
+        return None
+    root = _output_root()
+    if not root:
+        return None
+    try:
+        root_abs = os.path.abspath(root)
+        path = os.path.abspath(os.path.join(root_abs, *parts))
+        if os.path.commonpath([os.path.normcase(path), os.path.normcase(root_abs)]) != \
+                os.path.normcase(root_abs):
+            return None
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def reveal_saved(rel, opener=None):
+    """在文件管理器中定位并选中「已保存到 output」的文件（右键「查看已保存位置」）。
+    返回 (ok, info)：成功 info=绝对路径；失败 info ∈ invalid_path / not_found / reveal_failed。
+    opener 仅测试注入用（默认 _reveal_path），便于离线验证而不真正弹资源管理器。"""
+    path = saved_abs_path(rel)
+    if not path:
+        return False, "invalid_path"
+    if not os.path.isfile(path):
+        return False, "not_found"
+    err = (opener or _reveal_path)(path)
+    if err is not None:
+        return False, "reveal_failed"
     return True, path
 
 

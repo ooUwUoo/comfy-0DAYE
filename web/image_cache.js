@@ -17,7 +17,7 @@
 //      缩略图条内按 index 升序渲染（左新右旧），与「上一张=更新、下一张=更旧」的
 //      时间轴直觉一致。
 import { app } from "../../../scripts/app.js";
-import { isVueNodes, installCollapseFit } from "./od_engine.js";
+import { isVueNodes, installCollapseFit, onEngineSwitch } from "./od_engine.js";
 
 const NODE_NAME = "0DAYE_ImageCachePreview";
 // 高级整合版节点：预览面板 + 一键保存共用本文件的面板实现（旧节点行为不变）
@@ -41,6 +41,23 @@ const TOTAL_MIN = STAGE_MIN + THUMB_ROW_H + PAGER_H + PAD_V; // 正常态 DOM wi
 // 避免用户拖小节点到 < TOTAL_MIN 时 _arrangeWidgets 把节点自动撑回 TOTAL_MIN 导致跳动错位
 const MIN_CONTENT = THUMB_ROW_H + PAGER_H + PAD_V + GAP;
 
+// —— 标签分页（仅整合节点）——
+// 第 1 页「预览」= 标签条 + 预览面板 + save_to_disk + 缓存高级参数；
+// 第 2 页「保存参数设置」= 保存类 widget + filename_prefix 下的前缀助手面板。
+// 隐藏原生 widget 只改 `_visibility.surfaces`（canvas/vueNode/panel → never），
+// 绝不动 widget.hidden / options.hidden / 从 node.widgets 删除，保证序列化槽位不变。
+const TAB_H = 28;
+const TAB_PREVIEW = "preview";
+const TAB_SAVE = "save";
+const SAVE_PAGE_WIDGETS = [
+  "filename_prefix", "save_png", "extra_format", "quality", "mode",
+  "embed_parameters", "embed_lora", "embed_workflow", "save_workflow_json", "sanitize",
+  "positive_node_id", "negative_node_id", "sampler_node_id", "model_node_id",
+  "lora_node_id", "lora_override", "seed_override", "steps_override",
+  "positive_text", "negative_text",
+];
+const TAB_DOM_NAMES = new Set(["0daye_tabs", "0daye_imagecache", "0daye_prefixhelper"]);
+
 // —— advanced 折叠兜底（与 save_image_metadata.js 同款机制，实测踩坑勿删）——
 // 后端已给 history_key/store_full_image 声明 advanced=True，但新前端 V1→V2 转换层可能丢标记；
 // 补写 options.advanced + _visibility.surfaces（canvas 面必须保持 'shown'，否则旧版画得出点不动）。
@@ -49,6 +66,7 @@ function applyAdvancedFallback(node) {
   for (const name of ADV_WIDGETS) {
     const w = node?.widgets?.find((x) => x?.name === name);
     if (!w) continue;
+    if (node._odTabHidden?.has(w)) continue; // 分页隐藏优先，别把隐藏控件重新点亮
     if (w.options) w.options.advanced = true;
     const vis = w._visibility ?? w.visibility;
     if (vis?.surfaces) {
@@ -73,9 +91,16 @@ function ensureStyle() {
     /* Vue(Nodes 2.0)：DOM widget 的包装 div.dom-widget 默认落 subgrid 第一子列(min-content)，
    宽度只由内容决定、节点拉宽时不跟随。:has() 声明式跨满两列，重建包装 div 自动重新匹配。 */
 div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
+/* 标签条：固定 28px，margin:0（旧引擎元素高 = computedHeight - margin*2） */
+.od-tabs{display:flex;align-items:stretch;gap:4px;height:${TAB_H}px;margin:0;padding:2px 0;
+      box-sizing:border-box;font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;}
+.od-tabs button{flex:1 1 0;min-width:0;border:1px solid #3a3a44;background:#1c1c22;color:#a9a9b4;
+      border-radius:3px;cursor:pointer;font:inherit;line-height:1;padding:0 6px;}
+.od-tabs button:hover{border-color:#6a6a78;color:#dedee6;}
+.od-tabs button.on{border-color:#8a6;background:#26301f;color:#cfe8c0;}
 .od-icp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;color:#cfcfd6;
-      overflow:hidden;min-width:0;}
+      overflow:hidden;min-width:0;min-height:0;}
     /* 旧版界面拖小节点时空间不足：放开大图区最小高，内容裁剪在节点框内（防穿插到框外） */
     .od-icp.tiny .od-icp-stage{min-height:0;}
     .od-icp-stage{flex:1 1 auto;position:relative;min-height:${STAGE_MIN}px;border:1px solid #33333c;
@@ -294,6 +319,7 @@ function updateSaveButton(p, it, saved) {
   } else if (saved) {
     // 已保存的图，缓存侧原图会被清理（同像素所有组一致），这里明确告知
     p.saveBtn.title = `已保存到 output：${it.sp || "（清单里有记录）"}`
+      + "；点击在资源管理器定位"
       + (hasFullRes ? "" : "；缓存侧原图已清理，缩略图/预览仍保留");
   } else {
     p.saveBtn.title = hasFullRes
@@ -579,9 +605,9 @@ async function saveToOutput(p, it) {
     if (!r.ok || !d?.ok) {
       const err = d?.error || String(r.status);
       if (err === "full_missing") {
-        flashInfo(p, "原图已失效（轻量模式 temp 重启清空），无法保存原图");
+        alert("缓存侧原图已清理或失效（轻量模式 temp 重启会清空），无法重新保存；请重新生成后再保存。");
       } else if (err === "invalid_prefix") {
-        alert("保存失败：filename_prefix 为空或含非法路径（不能是绝对路径 / 不能含 ..）");
+        alert("保存失败：filename_prefix 含非法路径（不能是绝对路径 / 不能含 ..）");
       } else if (err === "no_format") {
         alert("保存失败：save_png 关 且 附带格式=不保存，没有可写的格式");
       } else {
@@ -607,6 +633,75 @@ async function saveToOutput(p, it) {
   } finally {
     savingGids.delete(it.gid);
     render(p);
+  }
+}
+
+// 复制文本到剪贴板（远程访问时资源管理器无法弹出 → 回退复制路径）。
+// navigator.clipboard 在非安全上下文/旧内核可能不可用，故保留 textarea + execCommand 兜底。
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+// 「查看已保存位置」：在资源管理器里定位并选中已保存到 output 的文件。
+// 任何失败都有可见反馈；文件被手删时给出提示并允许按当前设置重新保存；
+// 服务端无法调起文件管理器（远程访问等）→ 复制绝对路径到剪贴板。
+async function revealSaved(p, it) {
+  if (!it?.sp) {
+    alert("这条记录缺少已保存路径（可能来自旧版本账本），请重新保存一次后再查看。");
+    return;
+  }
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/image_cache/reveal_saved", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: it.sp }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (d?.ok) {
+      flashInfo(p, `已在资源管理器定位：output/${it.sp}`);
+      return;
+    }
+    const err = d?.error || String(r.status);
+    if (err === "not_found") {
+      if (confirm(`已保存文件不存在：\noutput/${it.sp}\n\n是否按当前保存设置重新保存这张图？`)) {
+        // 后端 is_saved 会摘除失效账目；若原图已清理则明确提示无法重存
+        it.sv = 0;
+        delete it.sp;
+        await saveToOutput(p, it);
+      } else {
+        refreshItems(p.node); // 取消也刷新一次：让「已保存」标记与账本/磁盘实际状态一致
+      }
+      return;
+    }
+    if (err === "reveal_failed") {
+      const abs = d?.path || it.sp;
+      const copied = await copyText(abs);
+      alert(copied
+        ? `无法打开资源管理器（可能是远程访问）。已复制路径到剪贴板：\n${abs}`
+        : `无法打开资源管理器（可能是远程访问）。已保存路径：\n${abs}`);
+      return;
+    }
+    alert(`打开已保存位置失败：${err}`);
+  } catch (e) {
+    alert(`打开已保存位置失败：${e.message}`);
   }
 }
 
@@ -690,8 +785,13 @@ function openContextMenu(p, ev, it) {
     addItem("保存图像", () => saveImage(p, it, "preview"));
   }
   if (isSaveNode(p.node)) {
-    // 整合节点：与浏览器下载区分开——按节点保存设置写进 output（同像素只写一次）
-    addItem(it.sv ? "查看已保存位置" : "保存到输出目录", () => saveToOutput(p, it));
+    // 整合节点：已保存 → 资源管理器定位；未保存 → 按节点设置写入 output。
+    // 不再把「查看已保存位置」接到保存流程上（那只会再走一次判重，用户看不到任何动作）。
+    if (it.sv) {
+      addItem("查看已保存位置", () => revealSaved(p, it));
+    } else {
+      addItem("保存到输出目录", () => saveToOutput(p, it));
+    }
   }
   addItem("打开图片路径", () => revealImage(it));
   document.body.appendChild(menu);
@@ -713,6 +813,7 @@ function openContextMenu(p, ev, it) {
 const SIDE_PAD = 15;
 function applyRootH(p) {
   p.root.style.flex = "";
+  if (p.pageHidden) return; // 分页隐藏：不参与宽度钉定（恢复时由 setPreviewPanelHidden 重刷）
   const vue = isVueNodes();
   p.root.style.height = vue ? "" : "100%";
   if (!vue) {
@@ -737,7 +838,7 @@ function bindEvents(node, p) {
       const it = st.items[st.index];
       if (!it) return;
       if (it.sv) {
-        flashInfo(p, `已保存：${it.sp || "（见清单记录）"}`);
+        revealSaved(p, it); // 已保存：资源管理器定位（失败有提示/剪贴板兜底）
         return;
       }
       saveToOutput(p, it);
@@ -857,6 +958,273 @@ async function clearHistory(node) {
   }
 }
 
+// —— 标签分页（仅整合节点；旧预览节点零影响）——
+function currentTab(node) {
+  return node?.properties?.odTab === TAB_SAVE ? TAB_SAVE : TAB_PREVIEW;
+}
+
+function tabWidgets(node) {
+  return (node?.widgets || []).filter(
+    (w) => w && typeof w.name === "string" && !TAB_DOM_NAMES.has(w.name));
+}
+
+// 被连线控件（含拖动转换成输入的 widget）跨页常显，避免连线端点被隐藏
+function widgetHasLink(node, w) {
+  if (w?.link != null) return true;
+  const inp = (node?.inputs || []).find((i) => i?.name === w?.name);
+  return inp?.link != null;
+}
+
+function setTabWidgetHidden(node, w, hidden) {
+  const map = node._odTabVis || (node._odTabVis = new Map());
+  if (!map.has(w)) {
+    const s = w?._visibility?.surfaces || {};
+    map.set(w, {
+      canvas: s.canvas ?? "shown",
+      vueNode: s.vueNode ?? "shown",
+      panel: s.panel ?? "shown",
+    });
+  }
+  const vis = w._visibility || (w._visibility = {});
+  vis.surfaces = vis.surfaces || {};
+  if (hidden) {
+    vis.surfaces.canvas = "never";
+    vis.surfaces.vueNode = "never";
+    vis.surfaces.panel = "never";
+    node._odTabHidden?.add(w);
+  } else {
+    const o = map.get(w);
+    vis.surfaces.canvas = o.canvas;
+    vis.surfaces.vueNode = o.vueNode;
+    vis.surfaces.panel = o.panel;
+    node._odTabHidden?.delete(w);
+  }
+}
+
+function setPreviewPanelHidden(node, p, hidden) {
+  p.pageHidden = !!hidden;
+  const w = p.widget;
+  if (w) {
+    if (!p._tabVisOrig) {
+      const s = w._visibility?.surfaces || {};
+      p._tabVisOrig = {
+        canvas: s.canvas ?? "shown",
+        vueNode: s.vueNode ?? "shown",
+        panel: s.panel ?? "shown",
+      };
+    }
+    const vis = w._visibility || (w._visibility = {});
+    vis.surfaces = vis.surfaces || {};
+    if (hidden) {
+      vis.surfaces.canvas = "never";
+      vis.surfaces.vueNode = "never";
+      vis.surfaces.panel = "never";
+    } else {
+      Object.assign(vis.surfaces, p._tabVisOrig);
+    }
+  }
+  p.root.style.display = hidden ? "none" : "";
+  if (!hidden) {
+    // Vue 下 DOM 可能被卸载重建：恢复时重刷 root 样式并重渲染
+    applyRootH(p);
+    render(p);
+  }
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+function applyTabPage(node, page) {
+  if (!isSaveNode(node)) return;
+  const tab = page === TAB_SAVE ? TAB_SAVE : TAB_PREVIEW;
+  node.properties = node.properties || {};
+  node.properties.odTab = tab;
+  node._odTabHidden = node._odTabHidden || new Set();
+  const saveSet = new Set(SAVE_PAGE_WIDGETS);
+  for (const w of tabWidgets(node)) {
+    // images 是必需输入，两页常显；其余按所属页隐藏；被连线控件跨页常显
+    let hidden;
+    if (w.name === "images") hidden = false;
+    else if (tab === TAB_SAVE) hidden = !saveSet.has(w.name);
+    else hidden = saveSet.has(w.name);
+    setTabWidgetHidden(node, w, hidden && !widgetHasLink(node, w));
+  }
+  const p = node._odIcp;
+  if (p) setPreviewPanelHidden(node, p, tab !== TAB_PREVIEW);
+  // 前缀助手面板：只切 display / 布局高，不 setSize（尺寸由本文件统一负责）
+  try { node._odPx?.setHidden?.(tab !== TAB_SAVE); } catch (_) {}
+  node._odTabs?.renderButtons?.();
+  assertTabVisible(node); // 防 syncVisibilityFromOptions 按原始 options 把它打回 advanced
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+// 每页高度记在 properties.odTabH（随工作流保存）。程序化 setSize 用 _odTabProg 计数屏蔽
+// （同步回调 + 下一拍异步回调都挡），只有真实尺寸变化才回写，避免把切页尺寸记成用户拖拽。
+function recordPageHeight(node, tab, height) {
+  // node.size 在新版 litegraph 可能是 Float32Array，不能只用 Array.isArray 判断
+  const raw = Number.isFinite(Number(height))
+    ? Number(height)
+    : Number(node.size?.[1] ?? 0);
+  const h = Math.round(raw || 0);
+  if (!h) return;
+  node.properties = node.properties || {};
+  const m = node.properties.odTabH || (node.properties.odTabH = {});
+  m[tab] = h;
+}
+
+function computePageTarget(node, tab) {
+  // 关键：某页有记录（用户拖过 / 上次落定）就优先用记录值；
+  // 不再 max(computeSize, 默认高)，否则用户拖小后会被默认值无条件抬回去。
+  const m = node.properties?.odTabH || {};
+  const remembered = Math.round(Number(m[tab]) || 0);
+  if (remembered > 0) return remembered;
+  let computed = 0;
+  try { computed = Math.round(Number((node.computeSize?.() || [])[1]) || 0); } catch (_) {}
+  // 从未记录过：预览页的弹性格子 computeSize 只给 MIN_CONTENT（大图区 0），用默认高兜底
+  const fallback = tab === TAB_PREVIEW ? DEFAULT_H_SAVE : 0;
+  return Math.max(computed, fallback);
+}
+
+// 同步完成：应用可见性 → computeSize → 一次 setSize（中间不 await / 不 setTimeout）
+function applyPageSize(node, tab) {
+  const w = Math.max(1, Math.round(Number(node.size?.[0]) || DEFAULT_W));
+  const target = computePageTarget(node, tab);
+  if (!target) return;
+  node._odTabProg = (Number(node._odTabProg) || 0) + 1;
+  try {
+    if (Math.round(Number(node.size?.[1]) || 0) !== target) node.setSize([w, target]);
+  } finally {
+    // 记下程序化落定后的真实高度：后续每帧兜底不会把它当用户拖拽再记一次
+    node._odLastH = Math.round(Number(node.size?.[1]) || 0);
+    setTimeout(() => {
+      node._odTabProg = Math.max(0, (Number(node._odTabProg) || 0) - 1);
+    }, 0);
+  }
+}
+
+function setTab(node, page) {
+  if (!isSaveNode(node)) return;
+  const next = page === TAB_SAVE ? TAB_SAVE : TAB_PREVIEW;
+  const cur = currentTab(node);
+  // 点当前页：完全幂等，不重新可见性/不 setSize（否则会把刚拖好的尺寸按旧记录还原）
+  if (next === cur) {
+    node._odTabs?.renderButtons?.();
+    return;
+  }
+  recordPageHeight(node, cur); // 离开前用当前真实高度落账
+  applyTabPage(node, next);
+  applyPageSize(node, next);
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+// 标签条永远可见：Nodes 2.0 会按 options 重算可见性（deriveWidgetSurfaces 优先读 options.surfaces），
+// 这里把三面钉成 shown/shown/never 并把 advanced 归零，且在每次页面应用/加载/引擎切换后重新断言。
+// 不写 options.hidden / widget.hidden，不动 serialize，保证 widgets_values 槽位不变。
+function assertTabVisible(node) {
+  const w = node?._odTabs?.widget;
+  if (!w) return;
+  try { w.advanced = false; } catch (_) {}
+  try {
+    if (w.options) {
+      w.options.advanced = false;
+      w.options.surfaces = { canvas: "shown", vueNode: "shown", panel: "never" };
+    }
+  } catch (_) {}
+  const vis = w._visibility || (w._visibility = {});
+  vis.surfaces = vis.surfaces || {};
+  vis.surfaces.canvas = "shown";
+  vis.surfaces.vueNode = "shown";
+  vis.surfaces.panel = "never";
+  vis.suppression = vis.suppression || { byExtension: false, byConnection: false };
+  vis.suppression.byExtension = false;
+}
+
+function createTabsWidget(node) {
+  const bar = document.createElement("div");
+  bar.className = "od-tabs";
+  const mk = (page, label) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.dataset.page = page;
+    const stop = (ev) => ev.stopPropagation();
+    b.addEventListener("pointerdown", stop);
+    b.addEventListener("mousedown", stop);
+    b.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation(); // 不触发节点选中/拖动，也不做滚轮/键盘切换
+      setTab(node, page);
+    });
+    return b;
+  };
+  const bPrev = mk(TAB_PREVIEW, "预览");
+  const bSave = mk(TAB_SAVE, "保存参数设置");
+  bar.append(bPrev, bSave);
+
+  const widget = node.addDOMWidget("0daye_tabs", "tabs", bar, {
+    serialize: false,
+    hideOnZoom: false,
+    hideInPanel: true,
+    margin: 0,
+    getMinHeight: () => TAB_H,
+  });
+  try {
+    const vis = widget._visibility || (widget._visibility = {});
+    vis.surfaces = vis.surfaces || {};
+    vis.surfaces.panel = "never";
+  } catch (_) {}
+  Object.defineProperty(widget, "computeLayoutSize", {
+    configurable: true,
+    get() {
+      return isVueNodes() ? null : () => ({ minHeight: TAB_H, maxHeight: TAB_H, minWidth: 1 });
+    },
+    set() {},
+  });
+  Object.defineProperty(widget, "computeSize", {
+    configurable: true,
+    get() {
+      return isVueNodes() ? (w) => [w ?? 1, TAB_H] : undefined;
+    },
+    set() {},
+  });
+  // 标签条固定在最前（serialize:false，不占 widgets_values 槽位）
+  const arr = node.widgets || [];
+  const idx = arr.indexOf(widget);
+  if (idx > 0) {
+    arr.splice(idx, 1);
+    arr.splice(0, 0, widget);
+  }
+
+  const api = {
+    widget,
+    renderButtons() {
+      const cur = currentTab(node);
+      bPrev.classList.toggle("on", cur === TAB_PREVIEW);
+      bSave.classList.toggle("on", cur === TAB_SAVE);
+    },
+    syncPanels() {
+      applyTabPage(node, currentTab(node));
+    },
+    init(restore) {
+      assertTabVisible(node);
+      if (restore) recordPageHeight(node, currentTab(node));
+      applyTabPage(node, currentTab(node));
+      applyPageSize(node, currentTab(node));
+    },
+    replay() {
+      assertTabVisible(node);
+      const tab = currentTab(node);
+      applyTabPage(node, tab);
+      try { node._odPx?.applyRoot?.(); } catch (_) {}
+      try { if (node._odIcp) { applyRootH(node._odIcp); render(node._odIcp); } } catch (_) {}
+      applyPageSize(node, tab);
+      node.graph?.setDirtyCanvas?.(true, true);
+    },
+  };
+  node._odTabs = api;
+  assertTabVisible(node);
+  api.renderButtons();
+  return widget;
+}
+
 function attachCache(node) {
   if (node._odIcp) {
     applyRootH(node._odIcp);
@@ -866,19 +1234,42 @@ function attachCache(node) {
   p.state = { items: [], index: 0, page: 0, perPage: 6 };
   p.node = node; // applyRootH 宽度同步要用
   node._odIcp = p;
+  // 整合节点：标签条固定在最前（先建，保证 node.widgets[0]）
+  if (isSaveNode(node)) createTabsWidget(node);
   // 拖节点边框 → onResize → 重钉 root 宽度（旧版 canvas 不设 widget 宽，防穿出）
   if (!p.resizeHooked) {
     p.resizeHooked = true;
     const prevResize = node.onResize;
-    node.onResize = function () {
+    node.onResize = function (size) {
       const r = prevResize?.apply(this, arguments);
-      try { applyRootH(p); } catch (_) {}
+      try {
+        applyRootH(p);
+        // 用户拖拽缩放 → 记入当前页高度。
+        // 关键修复：优先用回调参数 size（LiteGraph 拖拽时 node.size 可能尚未落定），
+        // 否则会记录旧高度，点标签时按旧值把节点还原。
+        // 程序化切页 setSize 期间 _odTabProg > 0，同步/异步回调都不记。
+        if (isSaveNode(node) && !(Number(node._odTabProg) || 0)) {
+          // LiteGraph 的 onResize(size) 可能是数组或 Float32Array；能读到就用回调值
+          const h = Number.isFinite(Number(size?.[1])) ? Number(size[1]) : undefined;
+          recordPageHeight(node, currentTab(node), h);
+          node._odLastH = Math.round(Number(node.size?.[1]) || 0);
+        }
+      } catch (_) {}
       return r;
     };
     // 兜底：部分版本 resize 拖拽不走 onResize，onDrawForeground 每帧校验（同值不写，零开销）
     const prevDF = node.onDrawForeground;
     node.onDrawForeground = function () {
-      try { if (!isVueNodes()) applyRootH(p); } catch (_) {}
+      try {
+        if (!isVueNodes()) applyRootH(p);
+        if (isSaveNode(node)) {
+          const h = Math.round(Number(node.size?.[1]) || 0);
+          if (h && h !== node._odLastH) {
+            node._odLastH = h;
+            if (!(Number(node._odTabProg) || 0)) recordPageHeight(node, currentTab(node), h);
+          }
+        }
+      } catch (_) {}
       return prevDF?.apply(this, arguments);
     };
   }
@@ -887,6 +1278,7 @@ function attachCache(node) {
     hideOnZoom: false,
     getMinHeight: () => MIN_CONTENT,
   });
+  p.widget = widget;
   // 弹性布局（同 image_compare）：只给 minHeight，把节点富余高度全交给大图区。
   // 注意（2026-10-24 拖拽错位修复）：minHeight 必须用 MIN_CONTENT 而非 TOTAL_MIN——
   // 旧版 _arrangeWidgets 中 distributeSpace 若返回 minSize=TOTAL_MIN，当用户拖小节点到
@@ -895,17 +1287,12 @@ function attachCache(node) {
   Object.defineProperty(widget, "computeLayoutSize", {
     configurable: true,
     get() {
+      // Nodes 2.0：不设 maxHeight，节点富余高度全部给大图区；隐藏由 _visibility 负责
       return () => ({ minHeight: MIN_CONTENT, minWidth: 1 });
     },
     set() {},
   });
-  Object.defineProperty(widget, "computeSize", {
-    configurable: true,
-    get() {
-      return isVueNodes() ? (w) => [w ?? 1, MIN_CONTENT] : undefined;
-    },
-    set() {},
-  });
+  // 不定义 computeSize：Vue 分支交给 computeLayoutSize/可见性决定，避免固定高把图像钉死
   applyRootH(p);
   bindEvents(node, p);
   render(p);
@@ -926,6 +1313,13 @@ app.registerExtension({
         if (!e.detail?.output?.items) return; // 非本节点产出的 ui（如纯输入节点）
         refreshItems(n);
       } catch (_) {}
+    });
+    // 引擎现场切换（不刷新页面）：重放当前页（可见性 + 面板样式 + 尺寸）
+    onEngineSwitch(() => {
+      for (const n of app.graph?._nodes ?? []) {
+        if (!isSaveNode(n)) continue;
+        try { n._odTabs?.replay?.(); } catch (_) {}
+      }
     });
   },
 
@@ -956,6 +1350,7 @@ app.registerExtension({
         setTimeout(() => {
           if (this._odConfigured) return; // 工作流加载节点保留保存尺寸
           try { this.setSize([DEFAULT_W, h]); } catch (_) {}
+          try { this._odTabs?.init?.(); } catch (_) {}
         }, 0);
       } catch (_) {}
       return r;
@@ -970,6 +1365,8 @@ app.registerExtension({
         applyAdvancedFallback(this); // 双保险（onAdded 时机更稳）
         installCollapseFit(this);
         if (this._odIcp) applyRootH(this._odIcp);
+        try { this._odTabs?.syncPanels?.(); } catch (_) {}
+        try { assertTabVisible(this); } catch (_) {}
         refreshItems(this);
       } catch (_) {}
       return ra;
@@ -986,6 +1383,8 @@ app.registerExtension({
         installCollapseFit(this);
         if (this._odIcp) applyRootH(this._odIcp);
         refreshItems(this);
+        // 工作流加载：widget 值就位后再落页面与尺寸（老工作流无 odTab → 预览页）
+        setTimeout(() => { try { this._odTabs?.init?.(true); } catch (_) {} }, 0);
       } catch (_) {}
       return rc;
     };
