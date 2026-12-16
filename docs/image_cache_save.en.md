@@ -21,7 +21,7 @@ Core inputs (visible on the node):
 | Input | Default | Description |
 |---|---|---|
 | `images` | — | Images to preview/save, batch supported; cached one by one and written on demand |
-| `filename_prefix` | empty | Filename prefix, **empty by default**: written directly to the `output/` root with the same 5-digit counter scheme as the core (e.g. `_00001_.png`, no subfolder). An empty value is valid; subfolders and placeholders are also supported (see below). The path-label panel (recent / my templates / labels) sits below it |
+| `filename_prefix` | `ComfyUI` | Filename prefix, default `ComfyUI` (same as the official SaveImage: written directly to the `output/` root as e.g. `ComfyUI_00001_.png`, no subfolder); **an empty value is still valid**, also writing to the root with names like `_00001_.png`; subfolders and placeholders are supported too (see below). The path-label panel (recent / my templates / labels) sits below it |
 | `save_to_disk` | **off** | Auto-save master switch: off = only the preview cache is written; on = every image is also written to `output/` with the settings below (one write per unique pixel) |
 | `save_png` | on | Main PNG (lossless; the only format that can embed a full ComfyUI workflow) |
 | `extra_format` | `JPEG` | Sidecar format: `不保存` (none) / `JPEG` / `WEBP`, at most two formats per image |
@@ -143,7 +143,7 @@ ComfyUI/user/0DAYE/
 └── image_cache_saved.json           # saved ledger (pixel hash → output-relative paths), max 5000
 ```
 
-Saved images live under `ComfyUI/output/`: the default empty prefix writes directly to the root (e.g. `_00001_.png`), while a prefix with subfolders writes into those subfolders. Files are permanent and appear in the Assets panel. Lightweight-mode originals live in `ComfyUI/temp/0DAYE_image_cache/` and are wiped on restart.
+Saved images live under `ComfyUI/output/`: the default `ComfyUI` prefix writes directly to the root (e.g. `ComfyUI_00001_.png`), an empty prefix also writes to the root with names like `_00001_.png`, and a prefix with subfolders writes into those subfolders. Files are permanent and appear in the Assets panel. Lightweight-mode originals live in `ComfyUI/temp/0DAYE_image_cache/` and are wiped on restart.
 
 ## Renderer compatibility
 

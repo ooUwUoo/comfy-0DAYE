@@ -87,7 +87,7 @@ try:
 except ImportError:  # pragma: no cover
     from shared_temp_store import pixel_hash_u8
 
-DEFAULT_PREFIX = ""  # 默认空前缀：直接写 output 根目录，文件名形如 _00001_.png（原生计数命名）
+DEFAULT_PREFIX = "ComfyUI"  # 与官方 SaveImage 一致：直接写 output 根目录，如 ComfyUI_00001_.png
 
 # 节点 widget 的默认值（一键保存请求缺字段时按这里兜底，与 schema 保持一致）
 _DEFAULTS = {
@@ -223,10 +223,11 @@ def _norm_prefix(v):
 
 
 def normalize_cfg(data):
-    """一键保存请求 → 内部配置。未知字段忽略；prefix=None 表示非法路径（空串是合法的默认值）。"""
+    """一键保存请求 → 内部配置。缺省 prefix 用默认值 ComfyUI；空串仍是合法的空前缀；
+    prefix=None 表示非法路径。"""
     d = data if isinstance(data, dict) else {}
     return {
-        "prefix": _norm_prefix(d.get("prefix")),
+        "prefix": _norm_prefix(d["prefix"]) if "prefix" in d else DEFAULT_PREFIX,
         "save_png": _to_bool(d.get("save_png"), _DEFAULTS["save_png"]),
         "extra": _norm_extra(d.get("extra_format", _DEFAULTS["extra_format"])),
         "quality": _norm_quality(d.get("quality", _DEFAULTS["quality"])),
@@ -509,8 +510,9 @@ class ImageCacheSave(io.ComfyNode):
                     "filename_prefix",
                     default=DEFAULT_PREFIX,
                     tooltip=(
-                        "文件名前缀，默认留空：直接写 output 根目录，文件名由核心计数生成"
-                        "（如 _00001_.png）；可含子目录，空值合法；支持官方 "
+                        "文件名前缀，默认 ComfyUI（与官方 SaveImage 一致，直接写 output 根目录，"
+                        "如 ComfyUI_00001_.png，不建子目录）；留空同样落根目录、按 _00001_.png 命名；"
+                        "可含子目录；支持官方 "
                         "%date:yyyy-MM-dd%、%batch_num%，"
                         "本节点另支持 %seed% %steps% %cfg% %sampler% %scheduler% %denoise% "
                         "%model% %width% %height% %prompt%，以及 %model20% 这类百分比截断。"
