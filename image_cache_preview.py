@@ -901,8 +901,9 @@ def clear_drawer(key):
 
 def preview_source(gid, info=None):
     """该组「大图」的可用源：_p → output 里 po 指向的已存文件 → 全分辨率 _f/_tf。
-    只开 JPG/WEBP 自动保存的组没有 _p，大图就靠 output 那份文件；
-    都没有返回 None（前端据此打失效角标、面板据此统计可清理条目）。"""
+    自动保存的组没有 _p；存过 PNG 的手动组 _p 也会被回收（见 drop_preview_by_px），
+    大图就靠 output 那份文件。都没有返回 None（前端据此打失效角标、面板据此统计可清理
+    条目）——绝不用 _t 缩略图顶替大图。"""
     if not isinstance(gid, str) or not _VALID_GID.match(gid):
         return None
     if info is None:
@@ -945,6 +946,35 @@ def saved_source(gid, fmts=("png", "jpg", "webp")):
             if path and os.path.isfile(path):
                 return path
     return None
+
+
+def drop_preview_by_px(px, src_rel):
+    """该像素已成功存过 PNG（output 里那份确实在）→ 回收同像素所有组的 _p 大图，
+    只留 _t 缩略图；索引登记 po 指向 output 那份 PNG（大图/下载改读它，不重算原图）。
+    与 drop_full_by_px 同一跨组口径；只删这些组自己的缓存文件，绝不碰 output。
+    返回删掉 _p 的组数（异常只打日志，不影响已完成的保存）。"""
+    if not px or not src_rel:
+        return 0
+    touched = 0
+    with _LOCK:
+        gids = [g for g, info in _INDEX["groups"].items() if info.get("px") == px]
+        for gid in gids:
+            info = _INDEX["groups"].get(gid)
+            if not info:
+                continue
+            info["po"] = src_rel   # 大图/下载源：output 里那份已存 PNG
+            info.pop("p", None)    # 索引里若残留 _p 标记一并清掉
+            path = _group_path(gid, info.get("e", "jpg"), "preview")
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    print(f"[ImageCache] 警告：删除预览图失败 {gid}：{e}")
+                    continue
+            touched += 1
+        if gids:
+            _save_index()
+    return touched
 
 
 def refresh_preview_output(gid):

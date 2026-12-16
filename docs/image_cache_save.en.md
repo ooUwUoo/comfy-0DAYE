@@ -91,7 +91,8 @@ Saving uses the node configuration **at click time**: prefix/subfolder, placehol
 
 - **Keyed by pixel + format**: all cache groups in the plugin share one ledger, and each image (pixel hash) is written **once per format** (PNG / JPG / WEBP). Formats already saved are skipped; missing ones can be added later (a JPG-only image shows **Add png**).
 - Ledger: `ComfyUI/user/0DAYE/image_cache_saved.json`; it records files per format and the saved state survives restarts (old `files`-style ledgers are migrated by file extension on load).
-- **The cached full-resolution original is deleted only once the image has been saved as PNG** (`_f`, including the lightweight-mode copy under `temp/`) — it may still be needed to add other formats. JPG/WEBP-only saves keep `_f` until a PNG is written; the 1024px preview (`_p`), thumbnail (`_t`) and drawer entries always stay.
+- **The cached full-resolution original is deleted only once the image has been saved as PNG** (`_f`, including the lightweight-mode copy under `temp/`) — it may still be needed to add other formats. JPG/WEBP-only saves keep `_f` until a PNG is written.
+- **After the PNG has been saved, only the thumbnail stays in the cache**: the 1024px preview `_p` is reclaimed for every group of that pixel, and the main view / right-click downloads read the saved PNG in `output/` instead (`po` reference, no re-encoding). If that output file is later deleted the entry is honestly marked broken (`pv=0`) — the `_t` thumbnail is never used as a substitute. Thumbnails and drawer entries always stay.
 - **Files already in `output/` are never touched**.
 - If a recorded output file is deleted manually, that format counts as unsaved and can be saved again.
 - The ledger holds at most **5000 entries**; beyond that the oldest records are trimmed (only the "saved" mark is dropped, output files are untouched).
