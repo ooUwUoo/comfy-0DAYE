@@ -996,15 +996,10 @@ def group_file(gid, kind):
     return None
 
 
-def full_to_jpg(gid, quality=95):
-    """把某组的全分辨率 PNG（完整模式 _f 或轻量模式 temp 临时原图）即时转码为 JPG 字节流
-    （不落盘、无额外缓存）。缓存优先、output 兜底：没有 _f 时才用 output 里已存的 PNG 当源
-    （只开 JPG/WEBP 自动保存且之后补了 PNG 的情况）。参数串从 PNG tEXt 取出并嵌进
-    EXIF UserComment（CivitAI 读取点，与保存元数据节点同约定）；alpha 通道随 convert("RGB")
-    自然丢弃（JPEG 不支持透明）。返回 bytes；图组不存在/无源/转码失败返回 None。"""
-    path = group_file(gid, "full") or saved_source(gid, ("png",))
-    if not path:
-        return None
+def png_to_jpg(path, quality=95):
+    """把一个 PNG 文件即时转码为 JPG 字节流（不落盘）。参数串从 PNG tEXt 或 JPEG EXIF
+    UserComment 取出并嵌进 EXIF UserComment（CivitAI 读取点，与保存元数据节点同约定）；
+    alpha 通道随 convert("RGB") 自然丢弃（JPEG 不支持透明）。失败返回 None。"""
     try:
         with Image.open(path) as im:
             params = (getattr(im, "text", None) or {}).get("parameters") \
@@ -1018,8 +1013,18 @@ def full_to_jpg(gid, quality=95):
         pil.save(buf, "JPEG", **kw)
         return buf.getvalue()
     except Exception as e:
-        print(f"[ImageCache] 警告：原图转 JPG 失败：{e}")
+        print(f"[ImageCache] 警告：PNG 转 JPG 失败：{e}")
         return None
+
+
+def full_to_jpg(gid, quality=95):
+    """把某组的全分辨率 PNG（完整模式 _f 或轻量模式 temp 临时原图）即时转码为 JPG 字节流
+    （不落盘、无额外缓存）。缓存优先、output 兜底：没有 _f 时才用 output 里已存的 PNG 当源
+    （自动保存开时缓存侧不写 _f）。返回 bytes；图组不存在/无源/转码失败返回 None。"""
+    path = group_file(gid, "full") or saved_source(gid, ("png",))
+    if not path:
+        return None
+    return png_to_jpg(path, quality)
 
 
 def _win_reveal(path):

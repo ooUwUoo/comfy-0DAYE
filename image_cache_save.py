@@ -291,6 +291,26 @@ def _read_full_png(path):
     return pil, parameters, prompt, extra
 
 
+def _read_exif_params(pil):
+    """从 JPG 的 EXIF UserComment 读回 A1111 参数串（写入端见 save_image_metadata._jpeg_exif：
+    8 字节前缀 ASCII/UNICODE + 正文）。源是 _p 预览图或 output 里那份 JPG 时用它补参数串。"""
+    try:
+        exif = pil.getexif()
+        sub = exif.get_ifd(0x8769) if hasattr(exif, "get_ifd") else {}
+        raw = (sub or {}).get(0x9286) or exif.get(0x9286)
+    except Exception:
+        return ""
+    if isinstance(raw, bytes):
+        head, body = raw[:8], raw[8:]
+        try:
+            if head.startswith(b"UNICODE"):
+                return body.decode("utf-16", "ignore").strip("\x00").strip()
+            return body.decode("utf-8", "ignore").strip("\x00").strip()
+        except Exception:
+            return ""
+    return str(raw or "").strip("\x00").strip()
+
+
 def _info_for_prefix(group, cfg, prompt, width, height):
     """构造占位符展开用的 info：优先该图自己的 pi 快照（不拿当前工作流顶替），
     旧组没有快照才回退用 _f 内嵌 prompt 图静态追溯（with_hash=False，不重算模型哈希）。"""
@@ -408,8 +428,9 @@ def save_cached_gid(gid, data):
     """一键保存：把缓存组 gid 按 data（节点当前 widget 值）写进 output。
 
     判重口径 = 像素 + 格式：当前开关涉及、且该图尚未存过的格式才写（wrote）；
-    已存过的格式跳过。补存源优先缓存 _f/_tf，没有但已存过 PNG 时用 output 里那份
-    PNG 作源转 JPG/WEBP；两者都没有返回 full_missing。
+    已存过的格式跳过。补存源优先级：缓存 _f/_tf → output 里已存的 PNG → _p 预览图
+    （最后这档会返回 src="preview"，前端提示 1024 预览画质低于原图）；三处都没有才
+    返回 full_missing。
 
     返回 dict：{ok, already?, files, wrote, formats, px, prefix} 或 {ok: False, error}。
     error ∈ invalid_gid / invalid_prefix / no_format / full_missing。
@@ -436,16 +457,24 @@ def _save_cached_gid_locked(gid, cfg):
         # 当前开关涉及的格式全都存过 → 不重复写，直接回已保存路径（即使 _f 已清理）
         return {"ok": True, "already": True, "files": saved_files(px),
                 "wrote": [], "formats": _fmt_list(have), "px": px}
-    # 补存源：缓存原图优先；没有但已存过 PNG → 读 output 里那份 PNG 作源
+    # 补存源（缓存优先、output 兜底、预览图最后）：凡是面板能渲染出来的图都能保存。
+    #   _f/_tf → output 里已存 PNG → _p 预览图（≥1024，允许保存但返回 src=preview 提示画质）
     path = group_file(gid, "full")
+    reduced = False
     if not path:
         png_rel = (have.get("png") or [None])[0]
         path = saved_abs_path(png_rel) if png_rel else None
+    if not path:
+        path = group_file(gid, "preview")
+        reduced = bool(path)
     if not path:
         return {"ok": False, "error": "full_missing", "px": px,
                 "formats": _fmt_list(have)}
 
     pil, raw_params, meta_prompt, meta_extra = _read_full_png(path)
+    if not raw_params:
+        # 源是 JPG（_p 预览图 / output 里那份 JPG）时参数串在 EXIF UserComment
+        raw_params = _read_exif_params(pil)
     if pil.mode not in ("RGB", "RGBA"):
         pil = pil.convert("RGB")
     width, height = pil.size
@@ -497,7 +526,8 @@ def _save_cached_gid_locked(gid, cfg):
             "files": saved_files(px) if px else wrote,
             "wrote": wrote, "formats": _fmt_list(have_after) or _fmt_list(
                 {f: [1] for f in missing}),
-            "px": px, "prefix": prefix}
+            "px": px, "prefix": prefix,
+            "src": "preview" if reduced else "full"}
 
 
 # ---------------------------------------------------------------------------

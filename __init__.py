@@ -35,6 +35,7 @@ from .image_cache_preview import (
     drawer_items as _image_cache_drawer_items,
     full_to_jpg as _image_cache_full_to_jpg,
     group_file as _image_cache_group_file,
+    png_to_jpg as _image_cache_png_to_jpg,
     saved_source as _image_cache_saved_source,
     reveal_group as _image_cache_reveal_group,
     reveal_saved as _image_cache_reveal_saved,
@@ -599,39 +600,60 @@ async def _image_cache_view_route(request):
 
 
 # 图像缓存预览：原图下载（右键「保存 PNG 原图 / 保存 JPG」）。
-# 源优先级固定为「缓存优先、output 兜底」：有 _f（完整模式永久原图 / 轻量 temp 原图）时
-# 完全走原路径、行为不变；只有缓存无 _f 时才回退到 output 里已存的文件（自动保存开且
-# PNG 已落盘的组）；两者都没有 → 404，前端给明确提示，不静默。
-# fmt=png 直接回传全分辨率 PNG（含工作流元数据，可拖回恢复工作流）；
-# fmt=jpg：已存 jpg/webp 直接原样回传，已存 png / 缓存 PNG 则即时转码（不落盘）。
-# Content-Disposition=attachment 强制浏览器走下载而非页内打开。
+# 源优先级固定为「缓存优先、output 兜底、预览图最后」，凡是面板能渲染出来的图都一定能下载：
+#   ① 缓存 _f（完整模式永久原图 / 轻量 temp 原图）——行为与之前完全一致；
+#   ② output 里已存的文件（自动保存开时缓存侧不写 _f）；
+#   ③ _p 预览图（≥1024，画质低于原图；本次新增）——响应头 X-0DAYE-Source: preview，
+#      文件名带 _preview，前端据此提示画质；
+#   ③ 都没有 → 404，前端给明确提示，不静默。
+# fmt=png 直接回传 PNG 字节；fmt=jpg：已存 jpg/webp 原样回传，PNG 源即时转码（不落盘）。
 @PromptServer.instance.routes.get("/comfy_0DAYE/image_cache/download")
 async def _image_cache_download_route(request):
     gid = request.query.get("id", "")
     # gid 合法性由 group_file/full_to_jpg 内部校验；这里再净化一次用于文件名（防引号破坏 header）
     safe_gid = re.sub(r"[^0-9A-Za-z_-]", "", gid)[:64] or "image"
+
+    def _hdrs(name, source):
+        return {"Content-Disposition": f'attachment; filename="{name}"',
+                "X-0DAYE-Source": source}
+
     if request.query.get("fmt", "png") == "jpg":
         data = _image_cache_full_to_jpg(gid)  # 缓存 _f 优先；无 _f 时内部回退 output 已存 PNG
         if data is not None:
             return web.Response(
                 body=data, content_type="image/jpeg",
-                headers={"Content-Disposition":
-                         f'attachment; filename="0DAYE_cache_{safe_gid}.jpg"'})
+                headers=_hdrs(f"0DAYE_cache_{safe_gid}.jpg", "full"))
         # 没有缓存原图、也没有已存 PNG → 用 output 里已存的 jpg/webp 原样回传
         src = _image_cache_saved_source(gid, ("jpg", "webp"))
-        if not src:
-            raise web.HTTPNotFound()
-        ext = os.path.splitext(src)[1].lower()
-        return web.FileResponse(
-            src,
-            headers={"Content-Disposition":
-                     f'attachment; filename="0DAYE_cache_{safe_gid}{ext}"'})
-    path = _image_cache_group_file(gid, "full") or _image_cache_saved_source(gid, ("png",))
-    if not path:
+        if src:
+            ext = os.path.splitext(src)[1].lower()
+            return web.FileResponse(
+                src, headers=_hdrs(f"0DAYE_cache_{safe_gid}{ext}", "saved"))
+        # 最后一档：_p 预览图（能渲染就能下载，文件名与响应头都标明是预览来源）
+        prev = _image_cache_group_file(gid, "preview")
+        if prev:
+            if prev.lower().endswith(".png"):
+                data = _image_cache_png_to_jpg(prev)
+                if data is not None:
+                    return web.Response(
+                        body=data, content_type="image/jpeg",
+                        headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview.jpg", "preview"))
+            ext = os.path.splitext(prev)[1].lower() or ".jpg"
+            return web.FileResponse(
+                prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview{ext}", "preview"))
         raise web.HTTPNotFound()
-    return web.FileResponse(
-        path,
-        headers={"Content-Disposition": f'attachment; filename="0DAYE_cache_{safe_gid}.png"'})
+    path = _image_cache_group_file(gid, "full") \
+        or _image_cache_saved_source(gid, ("png",))
+    if path:
+        return web.FileResponse(
+            path, headers=_hdrs(f"0DAYE_cache_{safe_gid}.png", "full"))
+    prev = _image_cache_group_file(gid, "preview")
+    if prev:
+        # 没有 PNG 原图时回传预览图本体（可能是 jpg），扩展名保持真实格式
+        ext = os.path.splitext(prev)[1].lower() or ".jpg"
+        return web.FileResponse(
+            prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview{ext}", "preview"))
+    raise web.HTTPNotFound()
 
 
 # 图像对比：全分辨率 PNG 即时转为 JPG 下载（右键「保存左侧/右侧 JPG」）。

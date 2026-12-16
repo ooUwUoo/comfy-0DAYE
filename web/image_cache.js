@@ -174,6 +174,9 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
       font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;color:#cfcfd6;}
     .od-icp-ctx-item{padding:5px 14px;cursor:pointer;white-space:nowrap;}
     .od-icp-ctx-item:hover{background:#33333c;}
+    /* 纯状态说明项：不可点击、无 hover 反馈（失效条目的「原文件不存在」提示） */
+    .od-icp-ctx-item.note{color:#8a8f98;cursor:default;}
+    .od-icp-ctx-item.note:hover{background:transparent;}
   `;
   document.head.appendChild(el);
 }
@@ -379,8 +382,11 @@ function updateSaveButton(p, it) {
   const missing = missingFormats(p.node, it);
   const hasFullRes = hasFull(it);
   const saving = savingGids.has(it.gid);
-  // 补存来源：缓存原图还在，或已存过 PNG（可拿 output 里那份 PNG 转 JPG/WEBP）
-  const canSave = hasFullRes || have.includes("png");
+  // 补存来源与后端 _save_cached_gid_locked 同口径：_f → output 已存 PNG → _p 预览图。
+  // 能以预览图渲染出来的图（pv !== 0）就一定可保存，只是画质降到 1024。
+  const renderable = it.pv !== 0;
+  const canSave = hasFullRes || have.includes("png") || renderable;
+  const previewOnly = canSave && !hasFullRes && !have.includes("png");
   const allSaved = have.length > 0 && missing.length === 0;
   p.saveBtn.style.display = "block";
   p.saveBtn.classList.toggle("saved", have.length > 0);
@@ -397,11 +403,13 @@ function updateSaveButton(p, it) {
       + "；点击在资源管理器定位"
       + (hasFullRes ? "" : "；缓存侧未留原图，补存其它格式直接读 output 里的 PNG");
   } else if (!canSave) {
-    p.saveBtn.title = "原图已失效（轻量模式 temp 重启清空）且未存过 PNG，无法补存；请重新生成";
+    p.saveBtn.title = "原文件不存在（缓存原图、output 里那份、预览图都没有）；请重新生成";
   } else {
     p.saveBtn.title = `按本节点保存设置写入 output：将写 ${missing.join("/")}`
       + (have.length ? `（已有 ${have.join("/")}）` : "")
-      + (hasFullRes ? "" : "；原图取自 output 里已保存的 PNG");
+      + (hasFullRes ? ""
+        : (previewOnly ? "；将使用 1024 预览图，画质低于原图"
+          : "；原图取自 output 里已保存的 PNG"));
   }
   p.autoChip.style.display = widgetValue(p.node, "save_to_disk", false) ? "block" : "none";
 }
@@ -640,20 +648,24 @@ async function saveImage(p, it, fmt) {
   try {
     const r = await fetch(downloadURL(it.gid, fmt));
     if (!r.ok) {
-      // 缓存优先、output 兜底都拿不到源时后端回 404 —— 给明确提示，不静默
+      // 缓存原图、output 已存文件、预览图三处都拿不到源时后端回 404 —— 给明确提示，不静默
       throw new Error(r.status === 404
-        ? "源文件不存在（缓存原图与 output 里那份文件都已缺失）"
+        ? "源文件不存在（缓存原图、output 里那份、预览图都取不到）"
         : `HTTP ${r.status}`);
     }
     const blob = await r.blob();
+    // 后端用 X-0DAYE-Source 标明来源：preview = 1024 预览图（画质低于原图）
+    const fromPreview = r.headers.get("x-0daye-source") === "preview";
     const ext = fmt;
-    const msg = fmt === "png"
-      ? "已保存 PNG 原图（含工作流元数据）"
-      : "已保存 JPG（含 CivitAI 参数串）";
+    const msg = fromPreview
+      ? `已保存${fmt.toUpperCase()}（1024 预览图，画质低于原图）`
+      : (fmt === "png"
+        ? "已保存 PNG 原图（含工作流元数据）"
+        : "已保存 JPG（含 CivitAI 参数串）");
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `0DAYE_cache_${it.gid}.${ext}`;
+    a.download = `0DAYE_cache_${it.gid}${fromPreview ? "_preview" : ""}.${ext}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 3000);
     flashInfo(p, msg);
@@ -707,7 +719,7 @@ async function saveToOutput(p, it) {
     if (!r.ok || !d?.ok) {
       const err = d?.error || String(r.status);
       if (err === "full_missing") {
-        alert("保存失败：缓存侧原图已清理或失效，且该图尚未存过 PNG，无法补存；"
+        alert("保存失败：缓存原图、output 里那份文件、预览图都取不到源；"
           + "请重新生成后再保存。");
       } else if (err === "invalid_prefix") {
         alert("保存失败：filename_prefix 含非法路径（不能是绝对路径 / 不能含 ..）");
@@ -728,9 +740,10 @@ async function saveToOutput(p, it) {
       flashInfo(p, `已保存：${it.sp || ""}（${savedFormats(it).join("/")}）`);
     } else if (Array.isArray(d.wrote) && d.wrote.length) {
       flashInfo(p, `已保存到 output/${d.wrote[0]}`
-        + (d.wrote.length > 1 ? ` 等 ${d.wrote.length} 个文件` : ""));
+        + (d.wrote.length > 1 ? ` 等 ${d.wrote.length} 个文件` : "")
+        + (d.src === "preview" ? "（使用 1024 预览图，画质低于原图）" : ""));
     } else {
-      flashInfo(p, "已保存");
+      flashInfo(p, d.src === "preview" ? "已保存（使用 1024 预览图，画质低于原图）" : "已保存");
     }
     // 只有该像素已存过 PNG 时后端才清理缓存侧 _f/_tf：只存 JPG/WEBP 时原图仍在
     if (savedFormats(it).includes("png")) {
@@ -921,6 +934,27 @@ function openContextMenu(p, ev, it) {
     });
     menu.appendChild(el);
   };
+  // 纯状态说明（不可点击）：用于「无可用源」这类没有对应动作的场合
+  const addNote = (label) => {
+    const el = document.createElement("div");
+    el.className = "od-icp-ctx-item note";
+    el.textContent = label;
+    menu.appendChild(el);
+  };
+  // 失效态唯一判据 = 三处源是否都缺（后端 preview_source 为 None → it.pv === 0），
+  // 不看 sf：账本里可能还留着已存格式，但文件已被删，此时任何下载项都会 404。
+  if (it.pv === 0) {
+    addNote("原文件不存在（缓存原图与 output 文件均已缺失）");
+    addItem("清理失效", () => cleanupBroken(p));
+    document.body.appendChild(menu);
+    ctxMenuEl = menu;
+    const r0 = menu.getBoundingClientRect();
+    menu.style.left = `${Math.min(ev.clientX, window.innerWidth - r0.width - 4)}px`;
+    menu.style.top = `${Math.min(ev.clientY, window.innerHeight - r0.height - 4)}px`;
+    document.addEventListener("pointerdown", onCtxOutside, true);
+    document.addEventListener("keydown", onCtxEscape, true);
+    return;
+  }
   addItem("打开图像", () => openImage(it));
   addItem("复制图像", () => copyImage(p, it));
   if (hasFull(it)) {
@@ -929,16 +963,23 @@ function openContextMenu(p, ev, it) {
     addItem("保存 PNG 原图", () => saveImage(p, it, "png"));
     addItem("保存 JPG", () => saveImage(p, it, "jpg"));
   } else {
-    // 缓存无 _f 时才 output 兜底（自动保存开且 PNG 已落盘 / 只开 JPG 时那份已存文件）
+    // 缓存无 _f 时才 output 兜底（自动保存开时缓存侧不写 _f）；
+    // 与下载路由同一口径：凡能渲染出来的图（pv !== 0）都能下载，最后回退 _p 预览图
     const sf = savedFormats(it);
     const canPng = sf.includes("png");
     const canJpg = sf.includes("jpg") || sf.includes("png");
+    const renderable = it.pv !== 0;
     if (canPng) addItem("保存 PNG 原图（取自 output）", () => saveImage(p, it, "png"));
     if (canJpg) addItem("保存 JPG（取自 output）", () => saveImage(p, it, "jpg"));
     if (!canPng && !canJpg) {
-      // 确实无源：明确提示，不静默、不回退到处理不了的路径
-      addItem("保存图像（无可用源）",
-        () => flashInfo(p, "原文件不存在：缓存原图与 output 里那份文件都已缺失，无法下载"));
+      if (renderable) {
+        addItem("保存 PNG（1024 预览图，画质低于原图）", () => saveImage(p, it, "png"));
+        addItem("保存 JPG（1024 预览图，画质低于原图）", () => saveImage(p, it, "jpg"));
+      } else {
+        // 确实无源：明确提示，不静默（与「保存这张」按钮的禁用条件一致）
+        addItem("保存图像（无可用源）",
+          () => flashInfo(p, "原文件不存在：缓存原图、output 里那份、预览图都取不到，无法下载"));
+      }
     }
   }
   if (isSaveNode(p.node)) {
