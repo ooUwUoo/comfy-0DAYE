@@ -2,7 +2,7 @@
 
 [中文](image_cache.zh-CN.md) | [Back to home](../README.md)
 
-A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node. For the combined "preview + one-click save to `output/`" form, see [Image Cache Preview & Save](image_cache_save.en.md).
+A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node. For the combined "preview + one-click save to `output/`" form, see [Image Cache Preview & Save](image_cache_save.en.md) (node `0DAYE_ImageCacheSave`). This node is a **base node** (preview only) and remains fully supported.
 
 **Category:** `0DAYE`
 

@@ -4,6 +4,8 @@
 
 Saves a main PNG plus an optional sidecar JPEG/WEBP (at most two formats, **no preview window** — connect an official Preview Image node if you want a preview) with CivitAI-recognizable A1111 metadata. Prompts, sampler settings, model and LoRAs are traced statically from the workflow (without triggering execution); model hashes are cached in `.sha256` sidecar files so they are computed only once.
 
+This is a **base node** (save on every run) and remains fully supported; for preview + save-on-demand in one node use [`0DAYE_ImageCacheSave`](image_cache_save.en.md) (both share the same save ledger).
+
 **Category:** `0DAYE`
 
 ## Inputs

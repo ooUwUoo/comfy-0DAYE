@@ -2,17 +2,19 @@
 
 [中文](image_cache_save.zh-CN.md) | [Back to home](../README.md)
 
-The advanced combined version of **Image Cache Preview** and **Save Image Metadata**: every image flowing through is archived into a paged drawer history, **nothing is written to `output/` by default**, and when you see a keeper you click **Save this image** on the main preview to write it out with this node's save settings. The existing `Image Cache Preview` and `Save Image Metadata` nodes are unchanged and remain fully usable; this node is an optional all-in-one form.
+The combined form of the two base nodes **Image Cache Preview** and **Save Image Metadata**: every image flowing through is archived into a paged drawer history, **nothing is written to `output/` by default**, and when you see a keeper you click **Save this image** on the main preview to write it out with this node's save settings. Both base nodes stay fully supported and are not deprecated (existing workflows rely on them); this node sits alongside them — pick whichever fits.
 
 **Category:** `0DAYE`
 
-## Relationship to the existing nodes
+## Relationship to the base nodes (side by side, pick as needed)
 
 | Node | Role |
 |---|---|
-| `Image Cache Preview` (`0DAYE_ImageCachePreview`) | Preview + cache only, never writes to disk |
-| `Save Image Metadata` (`SaveImageMetadata`) | Save only, no preview panel (writes on every run) |
-| **This node** (`0DAYE_ImageCacheSave`) | Preview + pick-and-save + optional auto-save in one node |
+| `Image Cache Preview` (`0DAYE_ImageCachePreview`) | Base node: preview + cache only, never writes to disk |
+| `Save Image Metadata` (`SaveImageMetadata`) | Base node: save only, no preview panel (writes on every run) |
+| **This node** (`0DAYE_ImageCacheSave`) | Preview + pick-and-save + optional auto-save in one node (**recommended for new workflows**) |
+
+All three share the same global image pool (600 groups) and the same pixel+format save ledger, so mixing them never duplicates disk usage: images cached by the base node show up as **Saved** here, and formats added here are recognized by the base node too.
 
 ## Inputs / Outputs
 
