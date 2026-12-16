@@ -33,13 +33,25 @@ const THUMB_H = 56;
 const THUMB_GAP = 4; // 缩略图间距
 const THUMB_ROW_H = THUMB_H + 8; // 缩略图条总高（含上下留白）
 const PAGER_H = 30; // 操作栏高（px，窄节点换行时自然增高）
-const STAGE_MIN = 160; // 大图区最小高
-const PAD_V = 8; // 上下留白
+const STAGE_MIN = 160; // 正常态希望的大图最小高；只用于 tiny 阈值，不参与布局最小高
+const PAD_V = 8; // 上下留白（padding 4×2）
 const GAP = 8; // flex gap 总和（gap:4px × 2 个间距）
-const TOTAL_MIN = STAGE_MIN + THUMB_ROW_H + PAGER_H + PAD_V; // 正常态 DOM widget 最小总高
-// 内容绝对最小高（stage 收缩到 0 时）：旧版 distributeSpace 用此值作为 minHeight，
-// 避免用户拖小节点到 < TOTAL_MIN 时 _arrangeWidgets 把节点自动撑回 TOTAL_MIN 导致跳动错位
+// tiny 阈值：低于「正常大图最小高 + 缩略图条 + 操作栏 + 留白/间距」时进入紧凑模式
+const TOTAL_MIN = STAGE_MIN + THUMB_ROW_H + PAGER_H + PAD_V;
+// DOM widget 的内容最小高：缩略图条 + 操作栏 + 留白/间距（大图区 min-height:0，可被压到 0）。
+// 合并节点另加 28px 标签条；这样任何允许的最小尺寸下缩略图条与操作栏都完整可见。
 const MIN_CONTENT = THUMB_ROW_H + PAGER_H + PAD_V + GAP;
+// 紧凑态（.od-icp.tiny）的实际行高：CSS 直接引用这两个常量，保证“最小高预算”与“真实可见行高”
+// 永远一致（改一处两处同步）。紧凑态预算 = 32 + 22 + 8 + 8 = 70；正常态 = 64 + 30 + 8 + 8 = 110。
+// 两态的大图区最小高都是 0（可被压到 0），预算里只算缩略图条 + 操作栏 + 留白/间隙。
+const TINY_THUMB_ROW_H = 32;
+const TINY_PAGER_H = 22;
+const TINY_CONTENT = TINY_THUMB_ROW_H + TINY_PAGER_H + PAD_V + GAP;
+// 拖拽手势标志：指针按下→抬起之间一律不 setSize（拖到一半被钳回去就是“弹跳感”）。
+// 抬起后由 settleAfterGesture() 统一校正一次；两引擎通用，不需要知道 resize 手柄在哪。
+let odPointerDown = false;
+// 校正迟滞：与目标高差 ≤4px 视为已到位，不 setSize（避免 1–2px 反复拉锯）。
+const SETTLE_PX = 4;
 
 // —— 标签分页（仅整合节点）——
 // 第 1 页「预览」= 标签条 + 预览面板 + save_to_disk + 缓存高级参数；
@@ -101,9 +113,9 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
 .od-icp{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;
       padding:4px 6px;font-family:Consolas,'Microsoft YaHei',monospace;font-size:12px;color:#cfcfd6;
       overflow:hidden;min-width:0;min-height:0;}
-    /* 旧版界面拖小节点时空间不足：放开大图区最小高，内容裁剪在节点框内（防穿插到框外） */
-    .od-icp.tiny .od-icp-stage{min-height:0;}
-    .od-icp-stage{flex:1 1 auto;position:relative;min-height:${STAGE_MIN}px;border:1px solid #33333c;
+    /* 大图区必须留在正常流里：flex:1 + min-height:0，空间不足时先收缩大图，
+       绝不能让绝对定位/负边距把下方缩略图条与操作栏压到它后面。 */
+    .od-icp-stage{flex:1 1 0;position:relative;min-height:0;border:1px solid #33333c;
       border-radius:3px;overflow:hidden;background:#101014;
       background-image:conic-gradient(#26262d 25%,#1c1c22 0 50%,#26262d 0 75%,#1c1c22 0);
       background-size:16px 16px;}
@@ -136,8 +148,15 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
       -webkit-user-drag:none;}
     .od-icp-thumb .od-icp-sv{position:absolute;right:2px;top:2px;width:7px;height:7px;
       border-radius:50%;background:#8ac47a;box-shadow:0 0 0 1px rgba(12,12,16,.8);pointer-events:none;}
-    .od-icp-pager{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:4px;
-      min-height:${PAGER_H}px;}
+    .od-icp-pager{flex:0 0 auto;display:flex;align-items:center;flex-wrap:nowrap;gap:4px;
+      min-height:${PAGER_H}px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;}
+    .od-icp-pager::-webkit-scrollbar{display:none;}
+    /* 小尺寸极简：缩略图条降高、操作栏紧凑，仍保留单行，绝不叠到大图后面 */
+    .od-icp.tiny .od-icp-thumbs{height:${TINY_THUMB_ROW_H}px;}
+    .od-icp.tiny .od-icp-thumb{width:${TINY_THUMB_ROW_H - 4}px;height:${TINY_THUMB_ROW_H - 4}px;}
+    .od-icp.tiny .od-icp-pager{min-height:${TINY_PAGER_H}px;gap:3px;}
+    .od-icp.tiny .od-icp-pager button{height:18px;line-height:16px;font-size:10px;padding:0 4px;}
+    .od-icp.tiny .od-icp-page{font-size:10px;min-width:28px;}
     .od-icp-pager button{flex:none;border:1px solid #4a4a55;background:#26262d;color:#cfcfd6;
       border-radius:3px;padding:0 6px;font-size:11px;height:22px;line-height:20px;cursor:pointer;}
     .od-icp-pager button:hover:not(:disabled){border-color:#7a7a88;background:#33333c;}
@@ -1056,8 +1075,9 @@ function applyTabPage(node, page) {
   node.graph?.setDirtyCanvas?.(true, true);
 }
 
-// 每页高度记在 properties.odTabH（随工作流保存）。程序化 setSize 用 _odTabProg 计数屏蔽
-// （同步回调 + 下一拍异步回调都挡），只有真实尺寸变化才回写，避免把切页尺寸记成用户拖拽。
+// 每页高度记在 properties.odTabH（随工作流保存）：preview / save 各记一份，互不影响。
+// 程序化 setSize 用 _odTabProg 计数屏蔽（同步回调 + 下一拍异步回调都挡）；
+// 指针按下期间不写（拖拽中不写），松手由 settleAfterGesture 写当前页真实高度。
 function recordPageHeight(node, tab, height) {
   // node.size 在新版 litegraph 可能是 Float32Array，不能只用 Array.isArray 判断
   const raw = Number.isFinite(Number(height))
@@ -1070,17 +1090,83 @@ function recordPageHeight(node, tab, height) {
   m[tab] = h;
 }
 
+// 节点 body 的最小高（不含标题）：computeSize([宽, 0]) 的竖向分量 = 8 + Σ(可见行最小高 + 行距) + 6。
+// 可见行由 isWidgetRowVisible 过滤（隐藏/折叠的高级控件不算），弹性面板只贡献自己的 minHeight。
+// 旧画布不能拿“当前高度 - freeWidgetSpace”，因为 freeWidgetSpace 是上一帧 arrange 的旧值，
+// 拖高当帧会误把新高度当内容高。预览页下限钳制（clampPreviewMin）用它当最小高。
+function bodyMinH(node) {
+  try {
+    const out = node.computeSize?.([Math.max(1, Number(node.size?.[0]) || DEFAULT_W), 0]);
+    return Math.max(1, Math.round(Number(out?.[1]) || 0));
+  } catch (_) {
+    return 0;
+  }
+}
+
+// 预览页当前生效的面板内容最小高：紧凑态（.od-icp.tiny，缩略图 32 + 操作栏 22）取 70，
+// 正常态（缩略图 64 + 操作栏 30）取 110。两态大图区最小高都是 0，预算只保缩略图条 + 操作栏。
+// 依据是 root 上真实生效的 class，因此“发布给引擎的最小行高”与“CSS 实际需要的行高”永远同源。
+// 旧画布另加 20：DOM widget 元素高 = 行高 − margin×2（BaseDOMWidgetImpl.DEFAULT_MARGIN = 10，
+// DomWidgets.vue 的 updateWidgets 实挖）；本面板没传 margin:0（标签条传了），不补这 20px
+// 缩到最小就会正好被裁掉 20px（缩略图条或操作栏被切一半）。Vue 的 grid 行不吃 margin。
+const OLD_CANVAS_MARGIN = 20;
+function previewContentMin(node) {
+  const root = node?._odIcp?.root;
+  const base = root?.classList?.contains("tiny") ? TINY_CONTENT : MIN_CONTENT;
+  return isVueNodes() ? base : base + OLD_CANVAS_MARGIN;
+}
+
+// 预览页下限钳制：只抬不压（拖大照旧填满/留白，由用户自由决定），目标 = body 最小高，
+// 保证缩到最小后缩略图条与操作栏仍完整可见。只作用于预览页（保存页不做任何钳制）。
+function clampPreviewMin(node) {
+  if (!isSaveNode(node) || currentTab(node) !== TAB_PREVIEW) return;
+  if (odPointerDown) return; // 拖动中不干预：松手后由 settleAfterGesture() 补下限
+  if (node._odClampBusy) return;
+  const target = bodyMinH(node);
+  if (!target) return;
+  const cur = Math.round(Number(node.size?.[1]) || 0);
+  if (cur >= target - SETTLE_PX) return; // 只钳下限且带迟滞，绝不把用户拖大的尺寸压回去
+  const w = Math.max(1, Math.round(Number(node.size?.[0]) || DEFAULT_W));
+  node._odClampBusy = true;
+  node._odTabProg = (Number(node._odTabProg) || 0) + 1;
+  try {
+    node.setSize([w, target]);
+    node._odLastH = Math.round(Number(node.size?.[1]) || 0);
+    node.graph?.setDirtyCanvas?.(true, true);
+  } catch (_) {
+  } finally {
+    setTimeout(() => {
+      node._odClampBusy = false;
+      node._odTabProg = Math.max(0, (Number(node._odTabProg) || 0) - 1);
+    }, 0);
+  }
+}
+
+// 手势结束后的统一校正：拖动过程中完全不干预，松手这里做一次。
+// 预览页先补下限，再把“当前页真实高度”写进 odTabH 对应 key（两页各自独立记忆）。
+function settleAfterGesture() {
+  for (const n of app.graph?._nodes ?? []) {
+    if (!isSaveNode(n)) continue;
+    try {
+      const tab = currentTab(n);
+      if (tab === TAB_PREVIEW) clampPreviewMin(n); // 只抬下限；保存页不钳制
+      recordPageHeight(n, tab, n.size?.[1]);
+    } catch (_) {}
+  }
+}
+
 function computePageTarget(node, tab) {
-  // 关键：某页有记录（用户拖过 / 上次落定）就优先用记录值；
-  // 不再 max(computeSize, 默认高)，否则用户拖小后会被默认值无条件抬回去。
-  const m = node.properties?.odTabH || {};
-  const remembered = Math.round(Number(m[tab]) || 0);
-  if (remembered > 0) return remembered;
+  // 预览页才有下限（标签条 + 缩略图条 + 操作栏），保存页不做任何上下限钳制
+  const floor = tab === TAB_PREVIEW ? bodyMinH(node) : 0;
+  // 目标页有记录就用记录（保存页记录多少用多少；预览页低于下限时取下限）
+  const remembered = Math.round(Number(node.properties?.odTabH?.[tab]) || 0);
+  if (remembered > 0) return Math.max(remembered, floor);
+  // 无记录：用 computeSize 初值
   let computed = 0;
   try { computed = Math.round(Number((node.computeSize?.() || [])[1]) || 0); } catch (_) {}
-  // 从未记录过：预览页的弹性格子 computeSize 只给 MIN_CONTENT（大图区 0），用默认高兜底
-  const fallback = tab === TAB_PREVIEW ? DEFAULT_H_SAVE : 0;
-  return Math.max(computed, fallback);
+  if (tab !== TAB_PREVIEW) return computed || DEFAULT_H_SAVE;
+  // 预览页的弹性格子 computeSize 只给 MIN_CONTENT（大图区 0），用默认高兜底
+  return Math.max(computed, floor, DEFAULT_H_SAVE);
 }
 
 // 同步完成：应用可见性 → computeSize → 一次 setSize（中间不 await / 不 setTimeout）
@@ -1249,10 +1335,21 @@ function attachCache(node) {
         // 否则会记录旧高度，点标签时按旧值把节点还原。
         // 程序化切页 setSize 期间 _odTabProg > 0，同步/异步回调都不记。
         if (isSaveNode(node) && !(Number(node._odTabProg) || 0)) {
+          // 两页都记账，但拖拽中不写（松手后由 settleAfterGesture 写当前页真实高度）
           // LiteGraph 的 onResize(size) 可能是数组或 Float32Array；能读到就用回调值
           const h = Number.isFinite(Number(size?.[1])) ? Number(size[1]) : undefined;
-          recordPageHeight(node, currentTab(node), h);
           node._odLastH = Math.round(Number(node.size?.[1]) || 0);
+          const tab = currentTab(node);
+          if (tab === TAB_PREVIEW) {
+            // 预览页只钳下限：拖到小于“标签条 + 当前态缩略图条/操作栏预算”时抬回最小高，
+            // 否则底行会被 body 的 overflow 裁掉；拖动中只记账不干预。
+            const floor = bodyMinH(node);
+            if (!odPointerDown) recordPageHeight(node, tab, h);
+            if (h && h < floor - SETTLE_PX) clampPreviewMin(node);
+          } else if (!odPointerDown) {
+            // 保存页：不钳制、不测量，只按用户拖到的高度记账
+            recordPageHeight(node, tab, h);
+          }
         }
       } catch (_) {}
       return r;
@@ -1262,11 +1359,21 @@ function attachCache(node) {
     node.onDrawForeground = function () {
       try {
         if (!isVueNodes()) applyRootH(p);
-        if (isSaveNode(node)) {
+        // 兜底：部分版本 resize 拖拽不走 onResize，onDrawForeground 每帧校验（同值不写，零开销）。
+        // 拖拽中（odPointerDown）一律不写，交给松手后的 settleAfterGesture。
+        if (isSaveNode(node) && !odPointerDown && !(Number(node._odTabProg) || 0)) {
           const h = Math.round(Number(node.size?.[1]) || 0);
           if (h && h !== node._odLastH) {
             node._odLastH = h;
-            if (!(Number(node._odTabProg) || 0)) recordPageHeight(node, currentTab(node), h);
+            const tab = currentTab(node);
+            if (tab === TAB_PREVIEW) {
+              // 预览页：低于下限（含 Vue 侧不回 onResize 的外部缩小）抬回最小高，再按生效高度记账
+              const floor = bodyMinH(node);
+              recordPageHeight(node, tab, h);
+              if (h < floor - SETTLE_PX) clampPreviewMin(node);
+            } else {
+              recordPageHeight(node, tab, h);
+            }
           }
         }
       } catch (_) {}
@@ -1276,19 +1383,22 @@ function attachCache(node) {
   const widget = node.addDOMWidget("0daye_imagecache", "imagecache", p.root, {
     serialize: false,
     hideOnZoom: false,
-    getMinHeight: () => MIN_CONTENT,
+    // 旧画布：DOM widget 行最小高按当前态预算动态给（紧凑 70 / 正常 110）
+    getMinHeight: () => previewContentMin(node),
   });
   p.widget = widget;
   // 弹性布局（同 image_compare）：只给 minHeight，把节点富余高度全交给大图区。
-  // 注意（2026-10-24 拖拽错位修复）：minHeight 必须用 MIN_CONTENT 而非 TOTAL_MIN——
-  // 旧版 _arrangeWidgets 中 distributeSpace 若返回 minSize=TOTAL_MIN，当用户拖小节点到
-  // < TOTAL_MIN 时会触发「总高超 body 高 → setSize 撑回」的循环，节点大小跳动、看起来错位。
-  // 用 MIN_CONTENT（stage=0）让节点可自由缩小；空间不足时由 .tiny 让 stage 收缩适应。
+  // 注意（2026-10-24 拖拽错位修复）：minHeight 必须用“当前态内容预算”而不是 TOTAL_MIN——
+  // TOTAL_MIN 含 160px 大图最小高，旧版 _arrangeWidgets 里 distributeSpace 返回 minSize=TOTAL_MIN 时，
+  // 用户拖小到 < TOTAL_MIN 会触发「总高超 body 高 → setSize 撑回」的循环，节点跳动、看起来错位。
+  // 改成两态预算（紧凑 70 / 正常 110，大图区都是 0）后最小高只保底缩略图条 + 操作栏，
+  // 再叠加 onResize/onDrawForeground 的下限钳制，就不会有撑回循环。
   Object.defineProperty(widget, "computeLayoutSize", {
     configurable: true,
     get() {
-      // Nodes 2.0：不设 maxHeight，节点富余高度全部给大图区；隐藏由 _visibility 负责
-      return () => ({ minHeight: MIN_CONTENT, minWidth: 1 });
+      // Nodes 2.0：不设 maxHeight，节点富余高度全部给大图区；隐藏由 _visibility 负责。
+      // minHeight 每次调用现取（紧凑态切换后引擎下一次 measure 就能拿到新下限）。
+      return () => ({ minHeight: previewContentMin(node), minWidth: 1 });
     },
     set() {},
   });
@@ -1321,6 +1431,24 @@ app.registerExtension({
         try { n._odTabs?.replay?.(); } catch (_) {}
       }
     });
+
+    // —— 拖拽手势：整个按下→抬起期间不钳制，抬起后统一校正一次 ——
+    // 监听 window（capture）而不是 resize 手柄：两引擎手柄实现不同（旧画布是 canvas 命中、
+    // Nodes 2.0 是 DOM 角标），用「指针是否按下」判定最稳，也不会漏掉 Vue 的 pointercapture。
+    window.addEventListener("pointerdown", () => { odPointerDown = true; }, true);
+    const endGesture = () => {
+      if (!odPointerDown) return;
+      odPointerDown = false;
+      // 引擎通常在 up 事件里才落定最终尺寸，等一拍再量
+      setTimeout(settleAfterGesture, 0);
+    };
+    window.addEventListener("pointerup", endGesture, true);
+    window.addEventListener("pointercancel", endGesture, true);
+    // 兜底：万一漏掉 up（在窗口外松手又没触发 blur），下一次“无按键移动”就当手势已结束
+    window.addEventListener("pointermove", (e) => {
+      if (odPointerDown && e.buttons === 0) endGesture();
+    }, true);
+    window.addEventListener("blur", endGesture); // 拖到窗口外松手/失焦也要收尾
   },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
