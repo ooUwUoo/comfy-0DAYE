@@ -30,7 +30,7 @@
                                  parameters 块），轻量模式下右键保存的就是它，C 站照样可读
   image_cache/{gid}_t.{png|jpg}  小图，长边 > THUMB_MAX_SIDE 时等比缩小（缩略图条用；不嵌元数据）
   image_cache/{gid}_f.png        全分辨率 PNG，内嵌 prompt/workflow/CivitAI 参数串
-                                 （store_full_image=完整模式才存；右键「保存 PNG 原图」用，
+                                 （store_full_image=完整模式才存；右键「下载 PNG（浏览器另存）」用，
                                  可拖回 ComfyUI 恢复工作流，info 带 "f" 标记）
   image_cache_history.json       {"groups": {gid: {w,h,e,f?,tf?}}, "drawers": {key: [gid...]}}
   大图/小图编码按有无 alpha 分流：RGBA 存 PNG（保留透明），RGB 存 JPEG q92
@@ -44,7 +44,7 @@
   prompt/workflow/参数串）写到 ComfyUI 官方 temp 目录下的插件子目录
   temp/0DAYE_image_cache/{gid}_f.png，索引带 "tf" 标记。回收完全交给官方机制——
   app/assets/lifecycle.py 的 cleanup_temp_filesystem 在启动与关闭时都会 rmtree 整个
-  temp 目录，无需自建 TTL/清理器。效果：任意模式下右键都能「保存 PNG 原图 / 保存 JPG」
+  temp 目录，无需自建 TTL/清理器。效果：任意模式下右键都能「下载 PNG / 下载 JPG（浏览器另存）」
   （JPG 由原图即时转码，EXIF UserComment 嵌参数串）；重启后临时原图被官方清空，
   tf 标记随索引校验自然消失，菜单自动降级为只存预览图。代价：重启即失效（启动也清），
   且跑图期间 temp 持续累积到关闭才释放（用户已知情接受）。
@@ -648,7 +648,7 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
              store_full=False（轻量模式）经会话级共享存储写官方 temp（重启即清），info 带 "tf"。
              两种模式都经 shared_temp_store 内容寻址：命中时在各自命名路径上硬链接落地
              （零拷贝，磁盘只占一份；与 ImageCompare 共享同一份索引）。两者右键都能
-             「保存 PNG 原图 / 保存 JPG」。
+             「下载 PNG / 下载 JPG（浏览器另存）」。
     store_preview=False（自动保存开着时）：不写 _p，只留 _t；info 带 "np"，
     大图源改由 output 里已存的那份文件提供（见 po，由 refresh_preview_output 登记）。"""
     try:

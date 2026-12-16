@@ -61,8 +61,8 @@ Right-click the **main preview** or **any thumbnail** for the same actions as th
 |---|---|---|
 | Open Image | Open the **original** (full-resolution PNG) in a new tab | Open the 1024px preview |
 | Copy Image | Copy the **original** to the clipboard | Copy the preview |
-| Save PNG Original | Download the **original PNG with prompt/workflow metadata embedded (drag back into ComfyUI to restore the workflow)** | — (falls back to "Save Image" for the preview) |
-| Save JPG | **Transcode the original to JPG on the fly** (quality 95, CivitAI parameter string in EXIF) | — (same fallback) |
+| Download PNG (browser save) | Download the **original PNG with prompt/workflow metadata embedded (drag back into ComfyUI to restore the workflow)** | — (falls back to "Save Image" for the preview) |
+| Download JPG (browser save) | **Transcode the original to JPG on the fly** (quality 95, CivitAI parameter string in EXIF) | — (same fallback) |
 | Reveal in Explorer | Locate and select the cache file in the file manager (prefers the original, falls back to the preview) | Same |
 
 **Saved images are CivitAI-readable in both formats**: the PNG original uses the tEXt `parameters` block, the JPG uses EXIF UserComment — both carry the A1111-format parameter string (positive/negative prompts, Steps/Sampler/CFG/Seed/size/model/LoRA hashes), exactly CivitAI's reading points. The PNG original additionally carries prompt/workflow for workflow restore.

@@ -216,7 +216,7 @@ function makeDom() {
   saveBtn.type = "button";
   saveBtn.className = "od-icp-save";
   saveBtn.textContent = "保存这张";
-  saveBtn.title = "按本节点的保存设置写入 output";
+  saveBtn.title = "把当前这张按本节点的保存设置写入 output（不是下载到浏览器）";
   const autoChip = document.createElement("div");
   autoChip.className = "od-icp-auto";
   autoChip.textContent = "自动保存：开";
@@ -658,10 +658,10 @@ async function saveImage(p, it, fmt) {
     const fromPreview = r.headers.get("x-0daye-source") === "preview";
     const ext = fmt;
     const msg = fromPreview
-      ? `已保存${fmt.toUpperCase()}（1024 预览图，画质低于原图）`
+      ? `已下载${fmt.toUpperCase()}（1024 预览图，画质低于原图）`
       : (fmt === "png"
-        ? "已保存 PNG 原图（含工作流元数据）"
-        : "已保存 JPG（含 CivitAI 参数串）");
+        ? "已下载 PNG 原图（含工作流元数据）"
+        : "已下载 JPG（含 CivitAI 参数串）");
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -670,7 +670,7 @@ async function saveImage(p, it, fmt) {
     setTimeout(() => URL.revokeObjectURL(url), 3000);
     flashInfo(p, msg);
   } catch (e) {
-    alert(`保存失败：${e.message}`);
+    alert(`下载失败：${e.message}`);
   }
 }
 // —— 一键保存到 output（仅整合节点）——
@@ -924,10 +924,11 @@ function openContextMenu(p, ev, it) {
   closeContextMenu();
   const menu = document.createElement("div");
   menu.className = "od-icp-ctx";
-  const addItem = (label, fn) => {
+  const addItem = (label, fn, title) => {
     const el = document.createElement("div");
     el.className = "od-icp-ctx-item";
     el.textContent = label;
+    if (title) el.title = title;
     el.addEventListener("click", () => {
       closeContextMenu();
       fn();
@@ -959,9 +960,11 @@ function openContextMenu(p, ev, it) {
   addItem("复制图像", () => copyImage(p, it));
   if (hasFull(it)) {
     // 缓存优先：任意模式有原图（完整=永久 _f；轻量=temp 临时原图）→ 两种格式都可存，
-    // 完全走原来的缓存路径，行为与之前一致
-    addItem("保存 PNG 原图", () => saveImage(p, it, "png"));
-    addItem("保存 JPG", () => saveImage(p, it, "jpg"));
+    // 完全走原来的缓存路径，行为与之前一致。文案区分：这一组是浏览器另存，不写 output。
+    addItem("下载 PNG（浏览器另存）", () => saveImage(p, it, "png"),
+      "浏览器下载全分辨率 PNG 原图到本机（不写入 output）");
+    addItem("下载 JPG（浏览器另存）", () => saveImage(p, it, "jpg"),
+      "浏览器下载 JPG 原图（不写入 output）");
   } else {
     // 缓存无 _f 时才 output 兜底（自动保存开时缓存侧不写 _f）；
     // 与下载路由同一口径：凡能渲染出来的图（pv !== 0）都能下载，最后回退 _p 预览图
@@ -969,12 +972,16 @@ function openContextMenu(p, ev, it) {
     const canPng = sf.includes("png");
     const canJpg = sf.includes("jpg") || sf.includes("png");
     const renderable = it.pv !== 0;
-    if (canPng) addItem("保存 PNG 原图（取自 output）", () => saveImage(p, it, "png"));
-    if (canJpg) addItem("保存 JPG（取自 output）", () => saveImage(p, it, "jpg"));
+    if (canPng) addItem("下载 PNG（浏览器另存）", () => saveImage(p, it, "png"),
+      "浏览器下载全分辨率 PNG 原图到本机（不写入 output）");
+    if (canJpg) addItem("下载 JPG（浏览器另存）", () => saveImage(p, it, "jpg"),
+      "浏览器下载 JPG 原图（不写入 output）");
     if (!canPng && !canJpg) {
       if (renderable) {
-        addItem("保存 PNG（1024 预览图，画质低于原图）", () => saveImage(p, it, "png"));
-        addItem("保存 JPG（1024 预览图，画质低于原图）", () => saveImage(p, it, "jpg"));
+        addItem("下载 PNG（1024 预览图，画质低于原图）", () => saveImage(p, it, "png"),
+          "浏览器下载当前预览图（不写入 output；画质低于原图）");
+        addItem("下载 JPG（1024 预览图，画质低于原图）", () => saveImage(p, it, "jpg"),
+          "浏览器下载当前预览图（不写入 output；画质低于原图）");
       } else {
         // 确实无源：明确提示，不静默（与「保存这张」按钮的禁用条件一致）
         addItem("保存图像（无可用源）",
@@ -987,11 +994,13 @@ function openContextMenu(p, ev, it) {
     // 不再把「查看已保存位置」接到保存流程上（那只会再走一次判重，用户看不到任何动作）。
     const missing = missingFormats(p.node, it);
     if (savedFormats(it).length && missing.length === 0) {
-      addItem("查看已保存位置", () => revealSaved(p, it));
+      addItem("查看已保存位置", () => revealSaved(p, it),
+        "在资源管理器里定位 output 中那份已保存文件（不重新保存）");
     } else {
       addItem(missing.length && savedFormats(it).length
         ? `补存 ${missing.join("/")} 到输出目录`
-        : "保存到输出目录", () => saveToOutput(p, it));
+        : "保存到输出目录（写入 output）", () => saveToOutput(p, it),
+      "按本节点的保存设置写进 output 并记账（与浏览器下载不同）");
     }
   }
   addItem("打开图片路径", () => revealImage(it));

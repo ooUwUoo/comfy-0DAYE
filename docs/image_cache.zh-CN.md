@@ -61,8 +61,8 @@
 |---|---|---|
 | 打开图像 | 新标签页打开**原图**（全分辨率 PNG） | 打开 1024px 预览图 |
 | 复制图像 | **原图**复制到剪贴板 | 预览图复制到剪贴板 |
-| 保存 PNG 原图 | 下载**原图 PNG（内嵌 prompt/workflow 元数据，可拖回 ComfyUI 恢复工作流）** | —（降级为「保存图像」，存预览图） |
-| 保存 JPG | 原图**即时转码 JPG**（质量 95，EXIF 内嵌 CivitAI 参数串） | —（同上降级） |
+| 下载 PNG（浏览器另存） | 下载**原图 PNG（内嵌 prompt/workflow 元数据，可拖回 ComfyUI 恢复工作流）** | —（降级为「保存图像」，存预览图） |
+| 下载 JPG（浏览器另存） | 原图**即时转码 JPG**（质量 95，EXIF 内嵌 CivitAI 参数串） | —（同上降级） |
 | 打开图片路径 | 资源管理器定位并选中缓存文件（优先原图，失效则定位预览图） | 同左 |
 
 **保存的图都能被 CivitAI 读出**：PNG 原图走 tEXt `parameters` 块，JPG 走 EXIF UserComment，内容都是 A1111 格式生成参数串（正面/负面提示词、Steps/Sampler/CFG/Seed/尺寸/模型/LoRA 哈希）——这正是 CivitAI 的读取点。PNG 原图在此基础上还多带 prompt/workflow（可拖回 ComfyUI 恢复工作流）。

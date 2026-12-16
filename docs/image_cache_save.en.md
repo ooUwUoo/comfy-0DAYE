@@ -82,7 +82,7 @@ Three entry points, acting on the current main image or the right-clicked thumbn
 | Entry point | Behavior |
 |---|---|
 | **Save this** button (top-right of the main preview) | Writes to `output/` with the current node settings; the button becomes **Saved** and shows the path. If only some formats exist it reads **Add jpg/…** and clicking writes only the missing ones |
-| Right-click → **Save to output directory** | Same as above (distinct from the browser-download "Save PNG original" / "Save JPG" items) |
+| Right-click → **Save to output directory (writes into output)** | Same as above (distinct from **Download PNG / Download JPG (browser save)**, which only save to your machine and never touch `output/`) |
 | Thumbnail **saved** dot | Status marker only; hover shows the path and saved formats (e.g. "saved png/jpg"), noting when the cached original has been cleaned |
 
 Saving uses the node configuration **at click time**: prefix/subfolder, placeholders, formats (PNG plus optional JPEG/WEBP), quality, parameter/LoRA/workflow embedding, standalone JSON and sanitization. The core increments same-name counters automatically, so existing files are never overwritten.
