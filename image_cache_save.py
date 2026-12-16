@@ -87,7 +87,7 @@ try:
 except ImportError:  # pragma: no cover
     from shared_temp_store import pixel_hash_u8
 
-DEFAULT_PREFIX = "0DAYE/cache_save"
+DEFAULT_PREFIX = ""  # 默认空前缀：直接写 output 根目录，文件名形如 _00001_.png（原生计数命名）
 
 # 节点 widget 的默认值（一键保存请求缺字段时按这里兜底，与 schema 保持一致）
 _DEFAULTS = {
@@ -170,12 +170,15 @@ def _norm_mode(v):
 
 
 def _valid_prefix(p):
-    """前缀安全校验：非空、长度受限、禁止绝对路径/盘符/UNC/`..` 段。
-    核心 get_save_image_path 还有 is_within_directory 兜底，这里只是不给它送坏输入。"""
+    """前缀安全校验：空串合法（原生根目录命名）；禁止绝对路径/盘符/UNC/`..` 段。
+    返回清洗后的前缀；空串表示空前缀；非法返回 None。核心 get_save_image_path 还有
+    is_within_directory 兜底，这里只是不给它送坏输入。"""
     if not isinstance(p, str):
         return None
     s = p.strip()
-    if not s or len(s) > 200:
+    if not s:
+        return ""
+    if len(s) > 200:
         return None
     if os.path.isabs(s) or s.startswith(("\\", "/")):
         return None
@@ -191,7 +194,8 @@ def sanitize_prefix_path(prefix):
     - Windows 非法字符 `<>:"/\\|?*` 与控制字符替换为 `-`；
     - 每段去首尾空格与点（Windows 会静默吞掉结尾点/空格）；
     - 单段 ≤80 字符、子目录 ≤4 层、整体前缀 ≤150 字符，避免超长路径落盘失败；
-    - 清洗后为空 → 回落 `image`。`%batch_num%` 的 `%` 不属非法字符，保留给后续替换。
+    - 清洗后为空 → 返回空串（空前缀合法：落 output 根目录，由核心计数生成 `_00001_` 命名）。
+    `%batch_num%` 的 `%` 不属非法字符，保留给后续替换。
     """
     segs = []
     for seg in str(prefix or "").replace("\\", "/").split("/"):
@@ -207,15 +211,22 @@ def sanitize_prefix_path(prefix):
             break
     out = "/".join(segs)[:_PREFIX_MAX].rstrip(" .")
     if not out or out.endswith("/"):
-        return "image"
+        return ""
     return out
 
 
+def _norm_prefix(v):
+    """前缀归一化：空串/缺省 = 空前缀（合法，落 output 根目录）；非法路径返回 None 由调用方拒绝。"""
+    if not isinstance(v, str):
+        v = "" if v is None else str(v)
+    return _valid_prefix(v)
+
+
 def normalize_cfg(data):
-    """一键保存请求 → 内部配置。未知字段忽略；非法 prefix 置空由调用方报错。"""
+    """一键保存请求 → 内部配置。未知字段忽略；prefix=None 表示非法路径（空串是合法的默认值）。"""
     d = data if isinstance(data, dict) else {}
     return {
-        "prefix": _valid_prefix(d.get("prefix")) or "",
+        "prefix": _norm_prefix(d.get("prefix")),
         "save_png": _to_bool(d.get("save_png"), _DEFAULTS["save_png"]),
         "extra": _norm_extra(d.get("extra_format", _DEFAULTS["extra_format"])),
         "quality": _norm_quality(d.get("quality", _DEFAULTS["quality"])),
@@ -312,6 +323,31 @@ def _params_for_save(raw_params, info, cfg):
     return params
 
 
+def _next_native_counter(folder):
+    """空前缀的文件名是 `_00001_.png` 形式；核心对空串会 normpath 成 "."（得到 "._00001_"），
+    所以这里按同样的 5 位计数规则自行扫描 output 根目录，保证不覆盖已有文件。"""
+    best = 0
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 1
+    for name in names:
+        if not name.startswith("_"):
+            continue
+        digits = name[1:].split("_")[0]
+        if digits.isdigit():
+            best = max(best, int(digits))
+    return best + 1
+
+
+def _resolve_save_path(prefix, output_dir, width, height):
+    """统一取保存路径：空前缀落 output 根目录并按 `_00001_` 原生命名；
+    非空前缀完全交给核心 get_save_image_path（子目录/占位符/计数/越界防护）。"""
+    if not prefix:
+        return output_dir, "", _next_native_counter(output_dir), "", ""
+    return folder_paths.get_save_image_path(prefix, output_dir, width, height)
+
+
 def save_cached_gid(gid, data):
     """一键保存：把缓存组 gid 的全分辨率原图按 data（节点当前 widget 值）写进 output。
 
@@ -320,7 +356,7 @@ def save_cached_gid(gid, data):
     整个「判重 → 读取 → 写盘 → 记账」在同一把短锁内完成，并发双击只会写一份。
     """
     cfg = normalize_cfg(data)
-    if not cfg["prefix"]:
+    if cfg["prefix"] is None:
         return {"ok": False, "error": "invalid_prefix"}
     with _SAVE_LOCK:
         return _save_cached_gid_locked(gid, cfg)
@@ -348,7 +384,7 @@ def _save_cached_gid_locked(gid, cfg):
     # 占位符展开后再清洗非法字符/长度/层级，确保落盘可用
     prefix = sanitize_prefix_path(_apply_filename_placeholders(cfg["prefix"], info))
     output_dir = folder_paths.get_output_directory()
-    folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
+    folder, filename, counter, _subfolder, _ = _resolve_save_path(
         prefix, output_dir, width, height)
     # 一键保存没有批次上下文：%batch_num% 按 0 处理（tooltip 已说明）
     base = filename.replace("%batch_num%", "0") + f"_{counter:05}_"
@@ -401,7 +437,7 @@ def _auto_save_batch(images, per_image, expanded_prefix, *,
     """逐张自动落盘；同名计数走 get_save_image_path，已保存像素直接跳过。"""
     output_dir = folder_paths.get_output_directory()
     width, height = int(images[0].shape[1]), int(images[0].shape[0])
-    folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
+    folder, filename, counter, _subfolder, _ = _resolve_save_path(
         expanded_prefix, output_dir, width, height)
     extra_pnginfo = meta_extra if meta_extra else None
     written = []
@@ -473,7 +509,9 @@ class ImageCacheSave(io.ComfyNode):
                     "filename_prefix",
                     default=DEFAULT_PREFIX,
                     tooltip=(
-                        "文件名前缀，可含子目录；支持官方 %date:yyyy-MM-dd%、%batch_num%，"
+                        "文件名前缀，默认留空：直接写 output 根目录，文件名由核心计数生成"
+                        "（如 _00001_.png）；可含子目录，空值合法；支持官方 "
+                        "%date:yyyy-MM-dd%、%batch_num%，"
                         "本节点另支持 %seed% %steps% %cfg% %sampler% %scheduler% %denoise% "
                         "%model% %width% %height% %prompt%，以及 %model20% 这类百分比截断。"
                         "一键保存按该图自己的元数据快照展开占位符，%batch_num% 按 0 处理；"
