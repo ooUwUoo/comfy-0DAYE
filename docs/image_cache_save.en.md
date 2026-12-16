@@ -67,7 +67,9 @@ The node is registered as an output node: **it runs and archives even when its o
 └───────────────────────────────┘
 ```
 
-Paging, previous/next-image and clear behave exactly like **Image Cache Preview** (thumbnails per page adapt to node width; new images show the newest first). The main preview always loads the 1024px preview (`_p`) and **never depends on the full-resolution original**, so cleaning the original after a save never leaves a blank preview.
+Paging, previous/next-image and clear behave exactly like **Image Cache Preview** (thumbnails per page adapt to node width; new images show the newest first). The main preview normally loads the 1024px preview (`_p`) and **never depends on the full-resolution original**; with JPG/WEBP-only auto-save no `_p` is written at all and the main view reads the saved file in `output/` instead. So neither a cleaned original nor a missing `_p` leaves a blank preview.
+
+If that `output/` file is deleted manually, the entry is **kept** and greyed out as **Invalid** with an explicit message on click; the **Clean invalid (N)** action removes such entries (and their thumbnails) after confirmation — never silently.
 
 The node has two tabs, **Preview** and **Save settings**: the preview tab holds the panel and cache options, the save tab holds the filename prefix (with its helper) and save parameters. The preview tab is the default and the active tab is remembered with the workflow. Both Nodes 2.0 and the classic canvas are supported, and the preview image stretches with the node height.
 
@@ -77,28 +79,30 @@ Three entry points, acting on the current main image or the right-clicked thumbn
 
 | Entry point | Behavior |
 |---|---|
-| **Save this** button (top-right of the main preview) | Writes to `output/` with the current node settings; the button becomes **Saved** and shows the path |
+| **Save this** button (top-right of the main preview) | Writes to `output/` with the current node settings; the button becomes **Saved** and shows the path. If only some formats exist it reads **Add jpg/…** and clicking writes only the missing ones |
 | Right-click → **Save to output directory** | Same as above (distinct from the browser-download "Save PNG original" / "Save JPG" items) |
-| Thumbnail **saved** dot | Status marker only; hover shows the path, noting when the cached original has been cleaned |
+| Thumbnail **saved** dot | Status marker only; hover shows the path and saved formats (e.g. "saved png/jpg"), noting when the cached original has been cleaned |
 
 Saving uses the node configuration **at click time**: prefix/subfolder, placeholders, formats (PNG plus optional JPEG/WEBP), quality, parameter/LoRA/workflow embedding, standalone JSON and sanitization. The core increments same-name counters automatically, so existing files are never overwritten.
 
 ## Deduplication
 
-- **Global, keyed by pixel hash**: all cache groups in the plugin share one ledger; the same image is written to `output/` only once, and repeated clicks return the existing path without writing again.
-- Ledger: `ComfyUI/user/0DAYE/image_cache_saved.json`; the "saved" state survives restarts.
-- **After a successful save only the cached full-resolution original is deleted** (`_f`, including the lightweight-mode copy under `temp/`); the 1024px preview (`_p`), thumbnail (`_t`) and drawer entries are kept and marked **Saved**.
+- **Keyed by pixel + format**: all cache groups in the plugin share one ledger, and each image (pixel hash) is written **once per format** (PNG / JPG / WEBP). Formats already saved are skipped; missing ones can be added later (a JPG-only image shows **Add png**).
+- Ledger: `ComfyUI/user/0DAYE/image_cache_saved.json`; it records files per format and the saved state survives restarts (old `files`-style ledgers are migrated by file extension on load).
+- **The cached full-resolution original is deleted only once the image has been saved as PNG** (`_f`, including the lightweight-mode copy under `temp/`) — it may still be needed to add other formats. JPG/WEBP-only saves keep `_f` until a PNG is written; the 1024px preview (`_p`), thumbnail (`_t`) and drawer entries always stay.
 - **Files already in `output/` are never touched**.
-- If a recorded output file is deleted manually, the image counts as unsaved and can be saved again.
+- If a recorded output file is deleted manually, that format counts as unsaved and can be saved again.
 - The ledger holds at most **5000 entries**; beyond that the oldest records are trimmed (only the "saved" mark is dropped, output files are untouched).
-- When several drawers share the same pixels, all groups referencing them are cleaned and marked **Saved** together, so there is never a clickable button whose original is already gone; clicking a saved button only shows the path and never writes a second copy.
+- When several drawers share the same pixels, every group referencing them is marked with the saved formats together, so there is never a clickable button whose original is already gone; when all formats exist, clicking only shows the path and never writes another copy.
 
 ## Auto-save (`save_to_disk`)
 
 - Off (default): the run only writes the preview cache and **does not touch `output/` at all**.
 - On: after caching, every image is written to `output/` and shares the same dedup ledger as one-click save. An **Auto-save: on** chip stays visible on the panel so a run cannot silently fill the disk.
 - If `save_png` is off and `extra_format` is `不保存` (none), auto-save is skipped with a warning.
-- Successful auto-saves also clean the cached original; the same image is skipped on later runs.
+- **With PNG auto-save on, no full-resolution original is cached** (PNG goes straight to `output/`), saving a whole copy of disk; if that write fails the `_f` original is written back to the cache so other formats can still be added later.
+- **With JPG/WEBP-only auto-save, no cached preview `_p` is written** (only the thumbnail `_t`), and the main view / right-click downloads read the saved file in `output/` (cached original first, `output/` as fallback). `_f` is still kept for a later PNG.
+- Auto-saves use the same "PNG already saved" rule for cleaning the cached original; later runs skip formats that already exist.
 
 ## Capacity: `history_max` and the image pool
 
@@ -114,16 +118,15 @@ Two capacity levels:
 - **Lowering takes effect on the next run**: reducing `history_max` does not immediately delete the current list; the drawer shrinks on the next execution (new image or duplicate hit).
 - The 300 parameter cap is further clamped by `POOL_MAX` at runtime, so a node never exceeds the global pool.
 - Rough disk usage: full mode, 600 groups ≈ **0.6–2.4 GB** depending on output resolution; lightweight mode ≈ **40–120 MB** under `user/0DAYE/` plus `temp/` usage that is released when ComfyUI closes.
-- Because saved originals are cleaned up, real usage is usually below these upper bounds when you save frequently.
+- Because originals are cleaned up once the image has been saved as PNG, real usage is usually below these upper bounds when you save frequently (PNG auto-save never writes `_f` in the first place).
 
-## Clean unreferenced
+## Clean unreferenced / Clean invalid
 
-The **Clean unreferenced** button reclaims caches that are no longer needed:
+Both cleanup actions **ask the backend for a count first and only run after you confirm; nothing is deleted silently**:
 
-1. It first asks the backend for an **estimated count** and only runs after you confirm;
-2. It deletes groups that are **not referenced by any drawer** *and* whose **original was already saved or is already gone**;
-3. Unreferenced groups whose original still exists and were never saved are kept (so images you have not reviewed yet are never deleted);
-4. It **never touches files already saved in `output/`**.
+- **Clean unreferenced** (evaluated across every workflow): deletes groups that are **not referenced by any drawer in any workflow** *and* whose **original was already saved or is already gone**. Unreferenced groups whose original still exists and were never saved are kept, so images you have not reviewed yet are never deleted.
+- **Clean invalid (N)**: removes entries **of this node** whose main image source is gone (the file in `output/` was deleted), together with their thumbnails; the button is greyed out when nothing is invalid. Groups still referenced by other drawers only lose this reference, never their files.
+- Neither ever **touches files already saved in `output/`**.
 
 This is useful after long use to reclaim "saved and no longer needed for review" caches, or lightweight-mode entries whose originals were lost on restart.
 
@@ -141,8 +144,8 @@ Supports the official `%date:yyyy-MM-dd%` and `%batch_num%`, plus the plugin ext
 ```
 ComfyUI/user/0DAYE/
 ├── image_cache/                     # cached images ({id}_p preview / {id}_t thumb / {id}_f full-res PNG)
-├── image_cache_history.json         # group index + per-node drawer lists
-└── image_cache_saved.json           # saved ledger (pixel hash → output-relative paths), max 5000
+├── image_cache_history.json         # group index + per-node drawer lists (incl. po saved file, np no-preview flags)
+└── image_cache_saved.json           # saved ledger (pixel hash → output-relative paths per format), max 5000
 ```
 
 Saved images live under `ComfyUI/output/`: the default `ComfyUI` prefix writes directly to the root (e.g. `ComfyUI_00001_.png`), an empty prefix is treated as `ComfyUI`, and a prefix with subfolders writes into those subfolders. Files are permanent and appear in the Assets panel. Lightweight-mode originals live in `ComfyUI/temp/0DAYE_image_cache/` and are wiped on restart.

@@ -30,9 +30,12 @@ from .image_cache_preview import (
     clear_drawer as _image_cache_clear_drawer,
     cleanup_unreferenced as _image_cache_cleanup_unreferenced,
     count_unreferenced as _image_cache_count_unreferenced,
+    cleanup_broken_previews as _image_cache_cleanup_broken,
+    count_broken_previews as _image_cache_count_broken,
     drawer_items as _image_cache_drawer_items,
     full_to_jpg as _image_cache_full_to_jpg,
     group_file as _image_cache_group_file,
+    saved_source as _image_cache_saved_source,
     reveal_group as _image_cache_reveal_group,
     reveal_saved as _image_cache_reveal_saved,
     saved_abs_path as _image_cache_saved_abs,
@@ -596,8 +599,11 @@ async def _image_cache_view_route(request):
 
 
 # 图像缓存预览：原图下载（右键「保存 PNG 原图 / 保存 JPG」）。
-# fmt=png 直接回传全分辨率 PNG（完整模式 _f 或轻量模式 temp 临时原图，含工作流元数据，
-# 可拖回恢复工作流）；fmt=jpg 由全分辨率 PNG 即时转码（不落盘），EXIF UserComment 嵌参数串。
+# 源优先级固定为「缓存优先、output 兜底」：有 _f（完整模式永久原图 / 轻量 temp 原图）时
+# 完全走原路径、行为不变；只有缓存无 _f 时才回退到 output 里已存的文件（自动保存开且
+# PNG 已落盘的组）；两者都没有 → 404，前端给明确提示，不静默。
+# fmt=png 直接回传全分辨率 PNG（含工作流元数据，可拖回恢复工作流）；
+# fmt=jpg：已存 jpg/webp 直接原样回传，已存 png / 缓存 PNG 则即时转码（不落盘）。
 # Content-Disposition=attachment 强制浏览器走下载而非页内打开。
 @PromptServer.instance.routes.get("/comfy_0DAYE/image_cache/download")
 async def _image_cache_download_route(request):
@@ -605,13 +611,22 @@ async def _image_cache_download_route(request):
     # gid 合法性由 group_file/full_to_jpg 内部校验；这里再净化一次用于文件名（防引号破坏 header）
     safe_gid = re.sub(r"[^0-9A-Za-z_-]", "", gid)[:64] or "image"
     if request.query.get("fmt", "png") == "jpg":
-        data = _image_cache_full_to_jpg(gid)
-        if data is None:
+        data = _image_cache_full_to_jpg(gid)  # 缓存 _f 优先；无 _f 时内部回退 output 已存 PNG
+        if data is not None:
+            return web.Response(
+                body=data, content_type="image/jpeg",
+                headers={"Content-Disposition":
+                         f'attachment; filename="0DAYE_cache_{safe_gid}.jpg"'})
+        # 没有缓存原图、也没有已存 PNG → 用 output 里已存的 jpg/webp 原样回传
+        src = _image_cache_saved_source(gid, ("jpg", "webp"))
+        if not src:
             raise web.HTTPNotFound()
-        return web.Response(
-            body=data, content_type="image/jpeg",
-            headers={"Content-Disposition": f'attachment; filename="0DAYE_cache_{safe_gid}.jpg"'})
-    path = _image_cache_group_file(gid, "full")
+        ext = os.path.splitext(src)[1].lower()
+        return web.FileResponse(
+            src,
+            headers={"Content-Disposition":
+                     f'attachment; filename="0DAYE_cache_{safe_gid}{ext}"'})
+    path = _image_cache_group_file(gid, "full") or _image_cache_saved_source(gid, ("png",))
     if not path:
         raise web.HTTPNotFound()
     return web.FileResponse(
@@ -706,15 +721,28 @@ async def _image_cache_save_route(request):
     return web.json_response(result)
 
 
-# 图像缓存预览 + 保存：清理未引用缓存。dry=true 只返回预计数量（面板确认弹窗），
-# dry=false 执行删除；只删「不被任何抽屉引用且原图已保存/已失效」的组，绝不碰 output。
+# 图像缓存预览 + 保存：清理缓存。两种模式（都必须用户确认后才会真删，绝不静默清理）：
+#   mode=unreferenced（默认，全局）：只删「不被任何抽屉引用且原图已保存/已失效」的组；
+#   mode=broken（按抽屉）：只删该抽屉里「大图源已失效」的条目（无 _p、output 里那份也
+#     已被删、原图也没了），含其缩略图；仍被其它抽屉引用的组只摘引用不删文件。
 @PromptServer.instance.routes.post("/comfy_0DAYE/image_cache/cleanup")
 async def _image_cache_cleanup_route(request):
     try:
         data = await request.json()
     except Exception:
         data = {}
-    dry = bool((data or {}).get("dry", True))
+    data = data if isinstance(data, dict) else {}
+    dry = bool(data.get("dry", True))
+    if str(data.get("mode", "unreferenced")) == "broken":
+        key = data.get("key", 0)
+        try:
+            if dry:
+                count = await asyncio.to_thread(_image_cache_count_broken, key)
+            else:
+                count = await asyncio.to_thread(_image_cache_cleanup_broken, key)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+        return web.json_response({"ok": True, "dry": dry, "mode": "broken", "count": count})
     try:
         if dry:
             count = await asyncio.to_thread(_image_cache_count_unreferenced)

@@ -148,6 +148,11 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
       -webkit-user-drag:none;}
     .od-icp-thumb .od-icp-sv{position:absolute;right:2px;top:2px;width:7px;height:7px;
       border-radius:50%;background:#8ac47a;box-shadow:0 0 0 1px rgba(12,12,16,.8);pointer-events:none;}
+    /* 失效条目：大图源（output 里那份）已不存在 → 灰化 + 明确角标，条目不自动删除 */
+    .od-icp-thumb.broken{border-color:#6a4a4a;opacity:.8;}
+    .od-icp-thumb .od-icp-bad{position:absolute;inset:0;display:flex;align-items:center;
+      justify-content:center;background:rgba(12,12,16,.62);color:#e09090;font-size:10px;
+      letter-spacing:1px;pointer-events:none;}
     .od-icp-pager{flex:0 0 auto;display:flex;align-items:center;flex-wrap:nowrap;gap:4px;
       min-height:${PAGER_H}px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;}
     .od-icp-pager::-webkit-scrollbar{display:none;}
@@ -251,14 +256,16 @@ function makeDom() {
   btnClear.classList.add("danger");
   const btnCleanup = mkBtn("清理未引用", "清理未被任何抽屉引用、且原图已保存或已失效的缓存（不会删除 output 已保存文件）", "cleanup");
   btnCleanup.classList.add("od-icp-cleanup");
+  const btnBroken = mkBtn("清理失效", "清理本节点里大图源已失效的条目（output 里那份文件已被删除），含其缩略图；需先确认", "broken");
+  btnBroken.classList.add("od-icp-cleanup");
   pager.append(btnNewest, btnPrevPage, pageLabel, btnNextPage, btnOldest, sep,
-    btnPrevImg, btnNextImg, btnClear, btnCleanup);
+    btnPrevImg, btnNextImg, btnClear, btnCleanup, btnBroken);
 
   root.append(stage, thumbs, pager);
   return {
     root, stage, big, badge, empty, thumbs, pager, saveBtn, autoChip,
     btnNewest, btnPrevPage, btnNextPage, btnOldest, btnPrevImg, btnNextImg, btnClear,
-    btnCleanup, pageLabel,
+    btnCleanup, btnBroken, pageLabel,
   };
 }
 
@@ -290,6 +297,7 @@ function renderBig(p) {
   if (!has) {
     p.big.dataset.gid = "";
     p.big.removeAttribute("src");
+    p.empty.textContent = "执行后显示图像";
     if (p.saveBtn) p.saveBtn.style.display = "none";
     if (p.autoChip) p.autoChip.style.display = "none";
     return;
@@ -297,7 +305,23 @@ function renderBig(p) {
   const idx = Math.max(0, Math.min(total - 1, st.index));
   st.index = idx;
   const it = st.items[idx];
+  if (it && it.pv === 0) {
+    // 大图源已失效（无 _p，output 里那份也已被删）：明确提示，不留空白破图
+    p.big.dataset.gid = "";
+    p.big.removeAttribute("src");
+    p.big.style.display = "none";
+    p.empty.style.display = "flex";
+    p.empty.textContent = "原文件不存在（output 里的文件已被删除）· 可点「清理失效」移除该条目";
+    p.badge.textContent = `${idx + 1}/${total} · 已失效`;
+    p.badge.style.display = "block";
+    if (p.saveBtn) p.saveBtn.style.display = "none";
+    if (p.autoChip) {
+      p.autoChip.style.display = widgetValue(p.node, "save_to_disk", false) ? "block" : "none";
+    }
+    return;
+  }
   if (it) {
+    if (p.empty.textContent !== "执行后显示图像") p.empty.textContent = "执行后显示图像";
     // 同 gid 且 src 未丢失时跳过（浏览器有 immutable 缓存，重复设值无网络开销）；
     // 但 Vue 重建 img 后 src 为空、dataset.gid 也丢失，必须重设
     const expected = viewURL(it.gid, "preview");
@@ -309,41 +333,75 @@ function renderBig(p) {
     // 注：badge 是 pointer-events:none，tooltip 只能挂到 stage 上才生效
     const cap = capOf(p.node);
     const full = cap > 0 && total >= cap;
-    const saved = !!it.sv;
+    const savedTxt = savedLabel(it);
     p.badge.textContent = (full ? `${idx + 1}/${total} · 已满` : `${idx + 1}/${total}`)
-      + (saved ? " · 已保存" : "");
+      + (savedTxt ? " · " + savedTxt : "");
     p.stage.title = full ? `已达本节点上限 ${cap} 张，可在高级参数 history_max 调大` : "";
-    updateSaveButton(p, it, saved);
+    updateSaveButton(p, it);
   }
 }
 
-// 一键保存按钮 / 自动保存角标（仅整合节点）：状态以后端 sv/sp 为准
-function updateSaveButton(p, it, saved) {
+// 已保存格式（判重口径 = 像素 + 格式）：后端按格式下发 it.sf；旧数据只有 sv 时按 png 兜底
+function savedFormats(it) {
+  if (Array.isArray(it?.sf)) return it.sf.filter((f) => typeof f === "string");
+  return it?.sv ? ["png"] : [];
+}
+
+// 当前开关涉及哪些格式：与后端 wanted_formats 同口径（save_png + extra_format）
+function wantedFormats(node) {
+  const out = [];
+  if (widgetValue(node, "save_png", true)) out.push("png");
+  const extra = String(widgetValue(node, "extra_format", "JPEG") || "");
+  if (extra.startsWith("JPEG")) out.push("jpg");
+  else if (extra.startsWith("WEBP")) out.push("webp");
+  return out;
+}
+
+function missingFormats(node, it) {
+  const have = savedFormats(it);
+  return wantedFormats(node).filter((f) => !have.includes(f));
+}
+
+function savedLabel(it) {
+  const sf = savedFormats(it);
+  return sf.length ? `已存 ${sf.join("/")}` : "";
+}
+
+// 一键保存按钮 / 自动保存角标（仅整合节点）：状态以后端 sf/sp 为准，按格式区分
+function updateSaveButton(p, it) {
   if (!p.saveBtn || !p.autoChip) return;
   if (!isSaveNode(p.node)) {
     p.saveBtn.style.display = "none";
     p.autoChip.style.display = "none";
     return;
   }
+  const have = savedFormats(it);
+  const missing = missingFormats(p.node, it);
   const hasFullRes = hasFull(it);
   const saving = savingGids.has(it.gid);
+  // 补存来源：缓存原图还在，或已存过 PNG（可拿 output 里那份 PNG 转 JPG/WEBP）
+  const canSave = hasFullRes || have.includes("png");
+  const allSaved = have.length > 0 && missing.length === 0;
   p.saveBtn.style.display = "block";
-  p.saveBtn.classList.toggle("saved", saved);
+  p.saveBtn.classList.toggle("saved", have.length > 0);
   // 连点防护：点击后立即进入「保存中…」并禁用，直到后端返回
-  p.saveBtn.textContent = saving ? "保存中…" : (saved ? "已保存" : "保存这张");
+  p.saveBtn.textContent = saving ? "保存中…" : (allSaved ? "已保存"
+    : (have.length ? `补存 ${missing.join("/")}` : "保存这张"));
   p.saveBtn.dataset.gid = it.gid;
-  p.saveBtn.disabled = saving || (!saved && !hasFullRes);
+  p.saveBtn.disabled = saving || (!allSaved && !canSave);
   if (saving) {
     p.saveBtn.title = "正在写入 output…";
-  } else if (saved) {
-    // 已保存的图，缓存侧原图会被清理（同像素所有组一致），这里明确告知
-    p.saveBtn.title = `已保存到 output：${it.sp || "（清单里有记录）"}`
+  } else if (allSaved) {
+    // 存过 PNG 的图缓存侧不再留原图（自动保存时从一开始就不写）→ 只说明来源，不说“已清理”
+    p.saveBtn.title = `已保存到 output：${it.sp || "（清单里有记录）"}（${have.join("/")}）`
       + "；点击在资源管理器定位"
-      + (hasFullRes ? "" : "；缓存侧原图已清理，缩略图/预览仍保留");
+      + (hasFullRes ? "" : "；缓存侧未留原图，补存其它格式直接读 output 里的 PNG");
+  } else if (!canSave) {
+    p.saveBtn.title = "原图已失效（轻量模式 temp 重启清空）且未存过 PNG，无法补存；请重新生成";
   } else {
-    p.saveBtn.title = hasFullRes
-      ? "按本节点保存设置（前缀/格式/画质/元数据/脱敏）写入 output"
-      : "原图已失效（轻量模式 temp 重启清空），无法保存原图";
+    p.saveBtn.title = `按本节点保存设置写入 output：将写 ${missing.join("/")}`
+      + (have.length ? `（已有 ${have.join("/")}）` : "")
+      + (hasFullRes ? "" : "；原图取自 output 里已保存的 PNG");
   }
   p.autoChip.style.display = widgetValue(p.node, "save_to_disk", false) ? "block" : "none";
 }
@@ -400,21 +458,36 @@ function renderThumbs(p) {
     im.draggable = false;
     // 竞态兜底：拉完清单到图片真正加载之间该组可能刚被全局池淘汰（后端 404），
     // 直接摘掉这一格，避免留下一个空白破图格（下一次 executed/list 刷新会补全列表）
-    im.addEventListener("error", () => box.remove());
+    im.addEventListener("error", () => {
+      if (it.pv === 0) { im.style.display = "none"; return; } // 失效条目保留格子，由角标提示
+      box.remove();
+    });
     box.appendChild(im);
-    if (it.sv) {
+    if (it.pv === 0) {
+      box.classList.add("broken");
+      const bad = document.createElement("span");
+      bad.className = "od-icp-bad";
+      bad.textContent = "失效";
+      box.appendChild(bad);
+      box.title = "原文件不存在（output 里的文件已被删除）· 可点「清理失效」移除";
+    }
+    const sf = savedFormats(it);
+    if (sf.length) {
       const mark = document.createElement("span");
       mark.className = "od-icp-sv";
-      // 同像素组的原图会被统一清理：明确提示，避免与「保存 PNG 原图」的语义混淆
-      const gone = hasFull(it) ? "" : "（原图已清理）";
-      mark.title = `已保存：${it.sp || ""}${gone}`;
+      // 只标格式与路径：自动保存 PNG 时缓存侧本来就不写原图，不能说成“原图已清理”
+      mark.title = `已存 ${sf.join("/")}：${it.sp || ""}`;
       box.appendChild(mark);
-      box.title += ` · 已保存${gone}`;
+      box.title += ` · 已存 ${sf.join("/")}`;
     }
     box.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     box.addEventListener("contextmenu", (ev) => openContextMenu(p, ev, it));
     box.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (it.pv === 0) {
+        // 明确提示，不弹栈也不静默；仍允许选中，由大图区显示「原文件不存在」
+        flashInfo(p, "原文件不存在：该条目的 output 文件已被删除，可点「清理失效」移除");
+      }
       const np = pageOfIndex(i, st.perPage);
       st.index = i;
       if (np === st.page) {
@@ -447,6 +520,16 @@ function renderPager(p) {
   p.btnClear.disabled = noItems;
   // 「清理未引用」只对整合节点显示（旧预览节点保持原样；清空按钮语义不同，不混用）
   if (p.btnCleanup) p.btnCleanup.style.display = isSaveNode(p.node) ? "" : "none";
+  if (p.btnBroken) {
+    p.btnBroken.style.display = isSaveNode(p.node) ? "" : "none";
+    // 失效条目只来自整合节点（大图源在 output），没有失效项时置灰避免误点
+    const broken = st.items.filter((x) => x && x.pv === 0).length;
+    p.btnBroken.disabled = !broken;
+    p.btnBroken.textContent = broken ? `清理失效(${broken})` : "清理失效";
+    p.btnBroken.title = broken
+      ? `本节点有 ${broken} 个失效条目，点击后确认再清理（含缩略图）`
+      : "没有失效条目（大图源均可用）";
+  }
 }
 
 // —— 视图状态同步入口：替换条目列表（新图/加载恢复/清空共用）——
@@ -555,18 +638,18 @@ async function copyImage(p, it) {
 //      preview=预览图兜底（原图已失效时，如重启后轻量模式历史）
 async function saveImage(p, it, fmt) {
   try {
-    let blob, ext, msg;
-    if (fmt === "preview") {
-      blob = await fetchBlob(it.gid, "preview");
-      ext = blob.type === "image/png" ? "png" : "jpg";
-      msg = "已保存预览图（含 CivitAI 参数）";
-    } else {
-      const r = await fetch(downloadURL(it.gid, fmt));
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      blob = await r.blob();
-      ext = fmt;
-      msg = fmt === "png" ? "已保存 PNG 原图（含工作流元数据）" : "已保存 JPG（含 CivitAI 参数串）";
+    const r = await fetch(downloadURL(it.gid, fmt));
+    if (!r.ok) {
+      // 缓存优先、output 兜底都拿不到源时后端回 404 —— 给明确提示，不静默
+      throw new Error(r.status === 404
+        ? "源文件不存在（缓存原图与 output 里那份文件都已缺失）"
+        : `HTTP ${r.status}`);
     }
+    const blob = await r.blob();
+    const ext = fmt;
+    const msg = fmt === "png"
+      ? "已保存 PNG 原图（含工作流元数据）"
+      : "已保存 JPG（含 CivitAI 参数串）";
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -624,7 +707,8 @@ async function saveToOutput(p, it) {
     if (!r.ok || !d?.ok) {
       const err = d?.error || String(r.status);
       if (err === "full_missing") {
-        alert("缓存侧原图已清理或失效（轻量模式 temp 重启会清空），无法重新保存；请重新生成后再保存。");
+        alert("保存失败：缓存侧原图已清理或失效，且该图尚未存过 PNG，无法补存；"
+          + "请重新生成后再保存。");
       } else if (err === "invalid_prefix") {
         alert("保存失败：filename_prefix 含非法路径（不能是绝对路径 / 不能含 ..）");
       } else if (err === "no_format") {
@@ -634,19 +718,25 @@ async function saveToOutput(p, it) {
       }
       return;
     }
-    if (d.already) {
-      if (Array.isArray(d.files) && d.files.length) { it.sv = 1; it.sp = d.files[0]; }
-      flashInfo(p, `已保存：${d.files?.[0] || it.sp || ""}`);
-    } else if (Array.isArray(d.files) && d.files.length) {
+    // 后端按「像素 + 格式」记账：只回写本次涉及的格式状态
+    if (Array.isArray(d.formats) && d.formats.length) {
+      it.sf = d.formats;
       it.sv = 1;
-      it.sp = d.files[0];
-      flashInfo(p, `已保存到 output/${d.files[0]}`);
+    }
+    if (Array.isArray(d.files) && d.files.length) it.sp = d.files[0];
+    if (d.already) {
+      flashInfo(p, `已保存：${it.sp || ""}（${savedFormats(it).join("/")}）`);
+    } else if (Array.isArray(d.wrote) && d.wrote.length) {
+      flashInfo(p, `已保存到 output/${d.wrote[0]}`
+        + (d.wrote.length > 1 ? ` 等 ${d.wrote.length} 个文件` : ""));
     } else {
       flashInfo(p, "已保存");
     }
-    // 后端保存成功后已清理缓存侧 _f/_tf：本地同步失效标记，右键菜单立即降级
-    delete it.f;
-    delete it.tf;
+    // 只有该像素已存过 PNG 时后端才清理缓存侧 _f/_tf：只存 JPG/WEBP 时原图仍在
+    if (savedFormats(it).includes("png")) {
+      delete it.f;
+      delete it.tf;
+    }
   } catch (e) {
     alert(`保存失败：${e.message}`);
   } finally {
@@ -701,8 +791,9 @@ async function revealSaved(p, it) {
     const err = d?.error || String(r.status);
     if (err === "not_found") {
       if (confirm(`已保存文件不存在：\noutput/${it.sp}\n\n是否按当前保存设置重新保存这张图？`)) {
-        // 后端 is_saved 会摘除失效账目；若原图已清理则明确提示无法重存
+        // 后端 saved_formats 会摘除失效账目；若原图已清理则明确提示无法重存
         it.sv = 0;
+        delete it.sf;
         delete it.sp;
         await saveToOutput(p, it);
       } else {
@@ -761,6 +852,43 @@ async function cleanupUnreferenced(p) {
 }
 
 
+// 清理本节点的失效条目：大图源（output 里那份）已被删除的条目。
+// 先 dry-run 拿数量并确认，确认后才真删；绝不自动静默清理。
+async function cleanupBroken(p) {
+  const key = Number(p.node?.id ?? -1);
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/image_cache/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry: true, mode: "broken", key }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.ok) throw new Error(d?.error || String(r.status));
+    const count = Number(d.count) || 0;
+    if (!count) {
+      flashInfo(p, "没有失效条目");
+      return;
+    }
+    const ok = window.confirm(
+      `预计清理 ${count} 个失效条目（大图源已不存在，含其缩略图）。\n`
+      + "只从本节点删除这些条目，不会删除 output 里的其它文件，也不会动其它节点的条目。\n"
+      + "确定继续？");
+    if (!ok) return;
+    const r2 = await app.api.fetchApi("/comfy_0DAYE/image_cache/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry: false, mode: "broken", key }),
+    });
+    const d2 = await r2.json().catch(() => ({}));
+    if (!r2.ok || !d2?.ok) throw new Error(d2?.error || String(r2.status));
+    flashInfo(p, `已清理 ${Number(d2.count) || 0} 个失效条目`);
+    refreshItems(p.node);
+  } catch (e) {
+    alert(`清理失效条目失败：${e.message}`);
+  }
+}
+
+
 // 打开文件管理器并定位选中该缓存文件（优先全分辨率原图，无则降级为预览图）
 async function revealImage(it) {
   try {
@@ -796,20 +924,33 @@ function openContextMenu(p, ev, it) {
   addItem("打开图像", () => openImage(it));
   addItem("复制图像", () => copyImage(p, it));
   if (hasFull(it)) {
-    // 任意模式有原图（完整=永久 _f；轻量=temp 临时原图）→ 两种格式都可存
+    // 缓存优先：任意模式有原图（完整=永久 _f；轻量=temp 临时原图）→ 两种格式都可存，
+    // 完全走原来的缓存路径，行为与之前一致
     addItem("保存 PNG 原图", () => saveImage(p, it, "png"));
     addItem("保存 JPG", () => saveImage(p, it, "jpg"));
   } else {
-    // 原图已失效（如重启后轻量模式历史，temp 被官方清空）→ 降级存预览图
-    addItem("保存图像", () => saveImage(p, it, "preview"));
+    // 缓存无 _f 时才 output 兜底（自动保存开且 PNG 已落盘 / 只开 JPG 时那份已存文件）
+    const sf = savedFormats(it);
+    const canPng = sf.includes("png");
+    const canJpg = sf.includes("jpg") || sf.includes("png");
+    if (canPng) addItem("保存 PNG 原图（取自 output）", () => saveImage(p, it, "png"));
+    if (canJpg) addItem("保存 JPG（取自 output）", () => saveImage(p, it, "jpg"));
+    if (!canPng && !canJpg) {
+      // 确实无源：明确提示，不静默、不回退到处理不了的路径
+      addItem("保存图像（无可用源）",
+        () => flashInfo(p, "原文件不存在：缓存原图与 output 里那份文件都已缺失，无法下载"));
+    }
   }
   if (isSaveNode(p.node)) {
-    // 整合节点：已保存 → 资源管理器定位；未保存 → 按节点设置写入 output。
+    // 整合节点：当前开关的格式全存过 → 资源管理器定位；缺格式 → 走保存/补写。
     // 不再把「查看已保存位置」接到保存流程上（那只会再走一次判重，用户看不到任何动作）。
-    if (it.sv) {
+    const missing = missingFormats(p.node, it);
+    if (savedFormats(it).length && missing.length === 0) {
       addItem("查看已保存位置", () => revealSaved(p, it));
     } else {
-      addItem("保存到输出目录", () => saveToOutput(p, it));
+      addItem(missing.length && savedFormats(it).length
+        ? `补存 ${missing.join("/")} 到输出目录`
+        : "保存到输出目录", () => saveToOutput(p, it));
     }
   }
   addItem("打开图片路径", () => revealImage(it));
@@ -856,8 +997,8 @@ function bindEvents(node, p) {
       ev.stopPropagation();
       const it = st.items[st.index];
       if (!it) return;
-      if (it.sv) {
-        revealSaved(p, it); // 已保存：资源管理器定位（失败有提示/剪贴板兜底）
+      if (savedFormats(it).length && missingFormats(p.node, it).length === 0) {
+        revealSaved(p, it); // 当前开关的格式都已存：资源管理器定位（失败有提示/剪贴板兜底）
         return;
       }
       saveToOutput(p, it);
@@ -867,6 +1008,12 @@ function bindEvents(node, p) {
     p.btnCleanup.addEventListener("click", (ev) => {
       ev.preventDefault();
       cleanupUnreferenced(p);
+    });
+  }
+  if (p.btnBroken) {
+    p.btnBroken.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      cleanupBroken(p);
     });
   }
   // 大图区/缩略图右键 → 自定义菜单；其余区域（操作栏）拦截默认菜单避免打断操作

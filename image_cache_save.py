@@ -11,8 +11,11 @@
      widget（filename_prefix 子目录 + 占位符、格式、画质、元数据/工作流嵌入、脱敏）
      单独写进 output；命名/计数完全走 get_save_image_path 既有机制，不另起一套；
   ③ save_to_disk 打开时在 execute 里逐张自动落盘；「已保存」账与手动保存共用，
-     同一像素哈希只写一次，重复点击/重复运行都不重复占盘；
-  ④ 保存成功后只删缓存侧全分辨率原图 _f（含同像素的所有组），_p/_t 与抽屉条目保留，
+     判重口径 = 像素 + 格式：同一张图先只存 JPG、之后再补存 PNG 不会互相覆盖；
+  ④ 只有「该像素已存过 PNG」时才删缓存侧全分辨率原图 _f（含同像素的所有组）；
+     只存了 JPG/WEBP 时原图必须保留，等以后补 PNG。save_to_disk 且 save_png 同时
+     打开时缓存侧一开始就不写 _f（PNG 直接落 output，省一份磁盘）；自动保存 PNG
+     失败会把 _f 补写回缓存，保证之后仍能补存其它格式。_p/_t 与抽屉条目保留，
      output 已保存文件绝不动（见 image_cache_preview.drop_full_by_px）。
 
 与旧节点的关系：
@@ -42,10 +45,14 @@ try:
         drop_full_by_px,
         group_file,
         group_info,
-        is_saved,
+        is_saved_png,
         mark_saved,
+        refresh_preview_output,
         retry_saved_full_cleanup,
+        saved_abs_path,
         saved_files,
+        saved_formats,
+        store_full_for_gid,
     )
     from .save_image_metadata import (
         _apply_filename_placeholders,
@@ -66,10 +73,14 @@ except ImportError:  # pragma: no cover - 测试环境无包上下文时回退�
         drop_full_by_px,
         group_file,
         group_info,
-        is_saved,
+        is_saved_png,
         mark_saved,
+        refresh_preview_output,
         retry_saved_full_cleanup,
+        saved_abs_path,
         saved_files,
+        saved_formats,
+        store_full_for_gid,
     )
     from save_image_metadata import (
         _apply_filename_placeholders,
@@ -325,10 +336,77 @@ def _params_for_save(raw_params, info, cfg):
     return params
 
 
-def save_cached_gid(gid, data):
-    """一键保存：把缓存组 gid 的全分辨率原图按 data（节点当前 widget 值）写进 output。
+# —— 格式判重（像素 + 格式）——
+_FORMAT_BY_EXTRA = {"JPEG": "jpg", "WEBP": "webp"}
+_FMT_ORDER = ("png", "jpg", "webp")
 
-    返回 dict：{ok, already?, files, px, prefix} 或 {ok: False, error}。
+
+def wanted_formats(save_png, extra):
+    """当前开关涉及的格式列表（png → 附带格式）。两页开关之外的任何格式都不会被写。"""
+    out = []
+    if save_png:
+        out.append("png")
+    fmt = _FORMAT_BY_EXTRA.get(extra or "")
+    if fmt:
+        out.append(fmt)
+    return out
+
+
+def _extra_for(missing):
+    """待补格式 → write_image_files 的 extra 参数（一次只写一种附带格式）。"""
+    if "jpg" in missing:
+        return "JPEG"
+    if "webp" in missing:
+        return "WEBP"
+    return None
+
+
+def _fmt_list(formats):
+    return [f for f in _FMT_ORDER if f in (formats or {})]
+
+
+def _existing_saved_base(have):
+    """已有保存文件 → (绝对目录, 文件名主干)。补写格式时与旧文件同名配对，
+    避免同一张图散成两组计数（先存 png、后补 jpg 时最关键）。"""
+    for fmt in _FMT_ORDER:
+        for rel in have.get(fmt) or []:
+            path = saved_abs_path(rel)
+            if path and os.path.isfile(path):
+                return os.path.dirname(path), os.path.splitext(os.path.basename(path))[0]
+    return None
+
+
+def _finish_record(px, gid, folder, files, output_dir):
+    """写盘后统一记账：按格式合并进已保存账，并按「该像素是否已存过 PNG」决定是否
+    清理缓存侧原图（只存 JPG/WEBP 时必须保留，等以后补 PNG）。返回本次写入的相对路径。"""
+    rel = [os.path.relpath(os.path.join(folder, f), output_dir).replace("\\", "/")
+           for f in files]
+    if not px:
+        return rel
+    if rel:
+        mark_saved(px, rel, gid or "")
+        # 没有 _p 的组（只开 JPG/WEBP 自动保存）：把大图源登记为 output 里已存的文件
+        if gid:
+            try:
+                refresh_preview_output(gid)
+            except Exception as e:
+                print(f"[ImageCacheSave] 警告：登记大图源失败（大图将回退缓存原图）：{e}")
+    if is_saved_png(px):
+        try:
+            drop_full_by_px(px, gid)
+        except Exception as e:
+            print(f"[ImageCacheSave] 警告：保存后清理缓存原图失败（已保存记录保留）：{e}")
+    return rel
+
+
+def save_cached_gid(gid, data):
+    """一键保存：把缓存组 gid 按 data（节点当前 widget 值）写进 output。
+
+    判重口径 = 像素 + 格式：当前开关涉及、且该图尚未存过的格式才写（wrote）；
+    已存过的格式跳过。补存源优先缓存 _f/_tf，没有但已存过 PNG 时用 output 里那份
+    PNG 作源转 JPG/WEBP；两者都没有返回 full_missing。
+
+    返回 dict：{ok, already?, files, wrote, formats, px, prefix} 或 {ok: False, error}。
     error ∈ invalid_gid / invalid_prefix / no_format / full_missing。
     整个「判重 → 读取 → 写盘 → 记账」在同一把短锁内完成，并发双击只会写一份。
     """
@@ -344,14 +422,23 @@ def _save_cached_gid_locked(gid, cfg):
     if not group:
         return {"ok": False, "error": "invalid_gid"}
     px = group.get("px")
-    # 全局判重：同一像素已落盘过 → 不重复写，直接回已保存路径（即使 _f 已被清理）
-    if px and is_saved(px):
-        return {"ok": True, "already": True, "files": saved_files(px), "px": px}
+    wanted = wanted_formats(cfg["save_png"], cfg["extra"])
+    if not wanted:
+        return {"ok": False, "error": "no_format"}
+    have = saved_formats(px) if px else {}
+    missing = [f for f in wanted if f not in have]
+    if not missing:
+        # 当前开关涉及的格式全都存过 → 不重复写，直接回已保存路径（即使 _f 已清理）
+        return {"ok": True, "already": True, "files": saved_files(px),
+                "wrote": [], "formats": _fmt_list(have), "px": px}
+    # 补存源：缓存原图优先；没有但已存过 PNG → 读 output 里那份 PNG 作源
     path = group_file(gid, "full")
     if not path:
-        return {"ok": False, "error": "full_missing", "px": px}
-    if not cfg["save_png"] and cfg["extra"] is None:
-        return {"ok": False, "error": "no_format"}
+        png_rel = (have.get("png") or [None])[0]
+        path = saved_abs_path(png_rel) if png_rel else None
+    if not path:
+        return {"ok": False, "error": "full_missing", "px": px,
+                "formats": _fmt_list(have)}
 
     pil, raw_params, meta_prompt, meta_extra = _read_full_png(path)
     if pil.mode not in ("RGB", "RGBA"):
@@ -361,11 +448,16 @@ def _save_cached_gid_locked(gid, cfg):
     # 占位符展开后再清洗非法字符/长度/层级；清洗为空回落 ComfyUI
     prefix = sanitize_prefix_path(_apply_filename_placeholders(cfg["prefix"], info))
     output_dir = folder_paths.get_output_directory()
-    # 所有前缀统一走核心：子目录/占位符/5 位计数/越界防护全部复用官方实现
-    folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
-        prefix, output_dir, width, height)
-    # 一键保存没有批次上下文：%batch_num% 按 0 处理（tooltip 已说明）
-    base = filename.replace("%batch_num%", "0") + f"_{counter:05}_"
+    paired = _existing_saved_base(have)
+    if paired:
+        # 补写格式：与已存文件同名配对（同一张图不散成两组计数）
+        folder, base = paired
+    else:
+        # 所有前缀统一走核心：子目录/占位符/5 位计数/越界防护全部复用官方实现
+        folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
+            prefix, output_dir, width, height)
+        # 一键保存没有批次上下文：%batch_num% 按 0 处理（tooltip 已说明）
+        base = filename.replace("%batch_num%", "0") + f"_{counter:05}_"
 
     write_meta = not args.disable_metadata
     native = cfg["mode"].startswith("原生")
@@ -387,22 +479,20 @@ def _save_cached_gid_locked(gid, cfg):
             px = None
     files = write_image_files(
         arr, pil, folder, base,
-        save_png=cfg["save_png"], extra=cfg["extra"], quality=cfg["quality"],
+        save_png=("png" in missing), extra=_extra_for(missing),
+        quality=cfg["quality"],
         write_params=write_params, params=params,
         write_workflow=write_workflow, meta_prompt=meta_prompt,
         meta_pnginfo=meta_extra, save_workflow_json=cfg["save_workflow_json"],
         extra_pnginfo=meta_extra if meta_extra else None,
     )
-    rel = [os.path.relpath(os.path.join(folder, f), output_dir).replace("\\", "/")
-           for f in files]
-    if rel and px:
-        mark_saved(px, rel, gid)
-        # 保存成功后清理缓存侧原图（失败只告警，不回滚已保存记录；启动/下次执行会补删）
-        try:
-            drop_full_by_px(px, gid)
-        except Exception as e:
-            print(f"[ImageCacheSave] 警告：保存后清理缓存原图失败（已保存记录保留）：{e}")
-    return {"ok": True, "already": False, "files": rel, "px": px, "prefix": prefix}
+    wrote = _finish_record(px, gid, folder, files, output_dir)
+    have_after = saved_formats(px) if px else {}
+    return {"ok": True, "already": False,
+            "files": saved_files(px) if px else wrote,
+            "wrote": wrote, "formats": _fmt_list(have_after) or _fmt_list(
+                {f: [1] for f in missing}),
+            "px": px, "prefix": prefix}
 
 
 # ---------------------------------------------------------------------------
@@ -412,13 +502,23 @@ def _save_cached_gid_locked(gid, cfg):
 def _auto_save_batch(images, per_image, expanded_prefix, *,
                      save_png, extra, quality, write_params, params,
                      write_workflow, meta_prompt, meta_extra, save_workflow_json):
-    """逐张自动落盘；同名计数走 get_save_image_path，已保存像素直接跳过。"""
+    """逐张自动落盘；判重口径 = 像素 + 格式：已存过的格式跳过、未存过的补写。
+    同名计数走 get_save_image_path；补写时与已存文件同名配对。与一键保存共用同一把锁
+    与同一本账。
+
+    返回 (written, need_full)：written = 本次写入的相对路径；
+    need_full = [(批次号, gid)]，这些图本轮本该写 PNG 却没写成（异常/没产出），
+    调用方据此把全分辨率原图补写回缓存，保证之后还能补存其它格式。"""
+    wanted = wanted_formats(save_png, extra)
+    if not wanted:
+        return [], []
     output_dir = folder_paths.get_output_directory()
     width, height = int(images[0].shape[1]), int(images[0].shape[0])
     folder, filename, counter, _subfolder, _ = folder_paths.get_save_image_path(
         expanded_prefix, output_dir, width, height)
     extra_pnginfo = meta_extra if meta_extra else None
     written = []
+    need_full = []
     for batch_number, image in enumerate(images):
         gid, px = per_image[batch_number] if batch_number < len(per_image) else (None, None)
         arr = np.clip(255.0 * image.cpu().numpy(), 0, 255).astype(np.uint8)
@@ -431,29 +531,31 @@ def _auto_save_batch(images, per_image, expanded_prefix, *,
         base = filename.replace("%batch_num%", str(batch_number)) + f"_{counter:05}_"
         # 与一键保存共用同一把短锁：检查账目 → 写盘 → 记账 原子化
         with _SAVE_LOCK:
-            skipped = bool(px) and is_saved(px)
-            if not skipped:
-                files = write_image_files(
-                    arr, img, folder, base,
-                    save_png=save_png, extra=extra, quality=quality,
-                    write_params=write_params, params=params,
-                    write_workflow=write_workflow, meta_prompt=meta_prompt,
-                    meta_pnginfo=meta_extra, save_workflow_json=save_workflow_json,
-                    extra_pnginfo=extra_pnginfo,
-                )
-                if files and px:
-                    rel = [os.path.relpath(os.path.join(folder, f), output_dir).replace("\\", "/")
-                           for f in files]
-                    mark_saved(px, rel, gid or "")
-                    try:
-                        drop_full_by_px(px, gid)
-                    except Exception as e:
-                        print(f"[ImageCacheSave] 警告：保存后清理缓存原图失败（已保存记录保留）：{e}")
-                    written.extend(rel)
-        if skipped:
-            print(f"[ImageCacheSave] 跳过已保存：px={px[:10]}…（不重复占盘）")
+            have = saved_formats(px) if px else {}
+            missing = [f for f in wanted if f not in have]
+            if not missing:
+                print(f"[ImageCacheSave] 跳过已保存格式：px={str(px)[:10]}…"
+                      f"（{'/'.join(wanted)} 均已存过）")
+            else:
+                paired = _existing_saved_base(have)
+                folder_now, base_now = paired if paired else (folder, base)
+                try:
+                    files = write_image_files(
+                        arr, img, folder_now, base_now,
+                        save_png=("png" in missing), extra=_extra_for(missing),
+                        quality=quality, write_params=write_params, params=params,
+                        write_workflow=write_workflow, meta_prompt=meta_prompt,
+                        meta_pnginfo=meta_extra, save_workflow_json=save_workflow_json,
+                        extra_pnginfo=extra_pnginfo,
+                    )
+                except Exception as e:
+                    print(f"[ImageCacheSave] 警告：自动保存失败（第 {batch_number + 1} 张）：{e}")
+                    files = []
+                written.extend(_finish_record(px, gid, folder_now, files, output_dir))
+                if "png" in missing and not any(str(f).endswith(".png") for f in files):
+                    need_full.append((batch_number, gid))
         counter += 1
-    return written
+    return written, need_full
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +603,7 @@ class ImageCacheSave(io.ComfyNode):
                 io.Boolean.Input(
                     "save_to_disk", default=False,
                     label_on="自动保存", label_off="仅预览",
-                    tooltip="总开关：关（默认）=执行时只写缓存预览；开=执行时把每张图按下面的保存设置写入 output（同一像素只写一次）",
+                    tooltip="总开关：关（默认）=执行时只写缓存预览；开=执行时把每张图按下面的保存设置写入 output（同一张图每种格式只写一次，缺的格式之后可补写）",
                 ),
                 io.Boolean.Input(
                     "save_png", default=True, label_on="保存", label_off="不存",
@@ -705,19 +807,28 @@ class ImageCacheSave(io.ComfyNode):
             snap_info = dict(info)
             snap_info["positive"] = _sanitize_text(str(info.get("positive") or ""))
 
+        # 自动保存时缓存侧只留必需的东西：
+        #   · 开 PNG 自动保存 → 不写全分辨率原图 _f（PNG 直接落 output），_p 照写；
+        #   · 只开 JPG/WEBP   → 不写大图 _p（大图源用 output 里那份），_f 照写（之后要补 PNG）。
+        # 手动保存（save_to_disk 关）行为完全不变：_p + _f 都写。
+        extra = _norm_extra(extra_format)
+        auto_on = bool(save_to_disk) and (bool(save_png) or extra is not None)
+        skip_cache_full = bool(save_to_disk) and bool(save_png)
+        skip_cache_preview = auto_on and not bool(save_png)
         per_image, _items = cache_image_batch(
-            images, history_key, history_max, store_full_image,
+            images, history_key, history_max,
+            bool(store_full_image) and not skip_cache_full,
             cache_prompt, cache_extra, params,
             save_info=snap_info,
             owner_id=(str(unique_id) if unique_id is not None else None),
+            store_preview=not skip_cache_preview,
         )
 
-        extra = _norm_extra(extra_format)
         if save_to_disk:
             if not save_png and extra is None:
                 print("[ImageCacheSave] 警告：save_png 关 且 附带格式=不保存，跳过自动保存")
             else:
-                _auto_save_batch(
+                _written, need_full = _auto_save_batch(
                     images, per_image, expanded_prefix,
                     save_png=bool(save_png), extra=extra,
                     quality=_norm_quality(quality),
@@ -726,6 +837,17 @@ class ImageCacheSave(io.ComfyNode):
                     meta_prompt=meta_prompt, meta_extra=meta_extra,
                     save_workflow_json=bool(save_workflow_json),
                 )
+                # 兜底：自动保存 PNG 失败（异常/没写出来）→ 把全分辨率原图补写回缓存，
+                # 保证这张图之后仍能补存其它格式；补写失败只记日志，不影响已完成的保存
+                for batch_number, gid in need_full:
+                    if not gid:
+                        continue
+                    try:
+                        store_full_for_gid(
+                            gid, images[batch_number],
+                            cache_prompt, cache_extra, params)
+                    except Exception as e:
+                        print(f"[ImageCacheSave] 警告：补写缓存原图失败（补存其它格式需重新生成）：{e}")
         # 自动保存可能刚清掉 _f / 写入已保存账 → 重新取一次面板清单（f/sv 才是最新）
         items = drawer_items(history_key)
         return io.NodeOutput(images, params,

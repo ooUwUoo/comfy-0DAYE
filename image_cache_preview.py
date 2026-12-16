@@ -241,12 +241,67 @@ def _save_index():
 # ---------------------------------------------------------------------------
 # 已保存清单（一键保存 / 自动保存共用的全局判重账）
 #
-# 键 = 像素哈希 px（与 groups[gid]["px"] 同一口径）；值 = 已写进 output 的文件相对路径。
+# 键 = 像素哈希 px（与 groups[gid]["px"] 同一口径）；值 = 按格式分组的已写文件：
+#   {"formats": {"png": [rel], "jpg": [rel], "webp": [rel]}, "t": 时间, "gid": 组号}
+# 判重口径是「像素 + 格式」：同一张图可先只存 JPG、之后再补存 PNG（或反过来）。
+# 旧账（{"files": [rel...]}）读入时按扩展名推断格式并一次性迁移，写回即新结构。
 # 判重范围：本插件所有缓存组（旧 ImageCachePreview 与新 ImageCacheSave 共用）；
 # 不追溯旧 SaveImageMetadata 写过的图（那批没有 px 记录，追溯需扫 output 逐图算哈希）。
-# 账内文件被用户手删 → 查询时自动摘除该条，允许重新保存。
-# 保存成功后只删缓存侧 _f（全分辨率原图）以省盘；_p/_t 与抽屉条目保留、output 绝不动。
+# 账内文件被用户手删 → 查询时自动摘除该格式，允许重新保存。
+# 缓存侧 _f 只在「该像素已存过 PNG」时才删（只存 JPG/WEBP 必须留着等补 PNG）；
+# _p/_t 与抽屉条目保留、output 绝不动。
 # ---------------------------------------------------------------------------
+
+# 账内格式键（与文件扩展名一一对应；.json 等工作流旁路文件不入账，避免占满 5000 条）
+_SAVED_FORMATS = ("png", "jpg", "webp")
+
+
+def fmt_of(rel):
+    """相对文件名 → 格式键（png / jpg / webp）；其它扩展名返回 None。"""
+    ext = os.path.splitext(str(rel))[1].lower()
+    if ext == ".png":
+        return "png"
+    if ext in (".jpg", ".jpeg"):
+        return "jpg"
+    if ext == ".webp":
+        return "webp"
+    return None
+
+
+def _norm_saved_entry(entry):
+    """账目归一化：新结构 formats{fmt:[rel]}；旧结构 files:[rel] 按扩展名推断迁移。
+    非法/空条目返回 None（调用方丢弃）。"""
+    if not isinstance(entry, dict):
+        return None
+    t = entry.get("t") if isinstance(entry.get("t"), int) else 0
+    gid = entry.get("gid")
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        gid = ""
+    formats = {}
+    raw = entry.get("formats")
+    if isinstance(raw, dict):
+        for fmt, files in raw.items():
+            if fmt not in _SAVED_FORMATS or not isinstance(files, list):
+                continue
+            # 只收相对路径（账迁移到别的安装目录仍可用；绝对路径一律丢弃）
+            rel = [f for f in files if isinstance(f, str) and f and not os.path.isabs(f)][:4]
+            if rel:
+                formats[fmt] = rel
+    files = entry.get("files")
+    if isinstance(files, list):
+        # 旧结构迁移（也兼容 formats 与 files 并存的中间态）
+        for f in files:
+            if not isinstance(f, str) or not f or os.path.isabs(f):
+                continue
+            fmt = fmt_of(f)
+            if not fmt:
+                continue
+            bucket = formats.setdefault(fmt, [])
+            if f not in bucket and len(bucket) < 4:
+                bucket.append(f)
+    if not formats:
+        return None
+    return {"formats": formats, "t": t, "gid": gid}
 
 
 def _trim_saved(saved):
@@ -274,20 +329,10 @@ def _load_saved():
     for px, entry in saved.items():
         if not isinstance(px, str) or not _VALID_PX.match(px):
             continue
-        if not isinstance(entry, dict):
+        norm = _norm_saved_entry(entry)
+        if not norm:
             continue
-        files = entry.get("files")
-        if not isinstance(files, list):
-            continue
-        # 只收相对路径（账迁移到别的安装目录仍可用；绝对路径一律丢弃）
-        rel = [f for f in files if isinstance(f, str) and f and not os.path.isabs(f)][:4]
-        if not rel:
-            continue
-        t = entry.get("t") if isinstance(entry.get("t"), int) else 0
-        gid = entry.get("gid")
-        if not isinstance(gid, str) or not _VALID_GID.match(gid):
-            gid = ""
-        out[px] = {"files": rel, "t": t, "gid": gid}
+        out[px] = norm
     _trim_saved(out)
     return out
 
@@ -315,50 +360,93 @@ def _output_root():
         return ""
 
 
+def _live_formats(entry):
+    """账目里「文件确实还在」的格式 → {fmt: [相对路径]}（只读，不改账）。"""
+    root = _output_root()
+    out = {}
+    for fmt, files in (entry.get("formats") or {}).items():
+        alive = [rel for rel in files if os.path.isfile(os.path.join(root, rel) if root else rel)]
+        if alive:
+            out[fmt] = alive
+    return out
+
+
 def _saved_abs_files(entry):
     """清单条目 → 仍然存在的 output 绝对路径列表（相对路径按当前 output 根解析）。"""
     root = _output_root()
     out = []
-    for rel in entry.get("files") or []:
-        path = os.path.join(root, rel) if root else rel
-        if os.path.isfile(path):
-            out.append(path)
+    for files in _live_formats(entry).values():
+        for rel in files:
+            out.append(os.path.join(root, rel) if root else rel)
     return out
 
 
-def is_saved(px):
-    """px 是否已落盘到 output 且至少一个文件仍在。文件全被手删 → 摘除记录、允许重存。"""
+def _flat_saved(formats):
+    """{fmt:[rel]} → 按 png/jpg/webp 顺序拍平的相对路径列表（展示用）。"""
+    out = []
+    for fmt in _SAVED_FORMATS:
+        out.extend(formats.get(fmt) or [])
+    return out
+
+
+def saved_formats(px):
+    """px 已保存的格式 → {fmt: [相对路径]}；文件全被手删的格式自动摘除并落盘。
+    调用方据此决定还要补写哪些格式（判重口径 = 像素 + 格式）。"""
     if not isinstance(px, str) or not _VALID_PX.match(px):
-        return False
+        return {}
     with _LOCK:
         entry = _SAVED.get(px)
         if not entry:
-            return False
-        if _saved_abs_files(entry):
-            return True
-        _SAVED.pop(px, None)
-        _save_saved()
-        return False
+            return {}
+        live = _live_formats(entry)
+        if live != entry.get("formats"):
+            if live:
+                _SAVED[px] = {"formats": live, "t": entry.get("t", 0),
+                              "gid": entry.get("gid", "")}
+            else:
+                _SAVED.pop(px, None)
+            _save_saved()
+        return live
+
+
+def is_saved(px):
+    """px 是否已落盘到 output 且至少一个格式的文件仍在。全被手删 → 摘除记录、允许重存。"""
+    return bool(saved_formats(px))
+
+
+def is_saved_png(px):
+    """px 是否已存过 PNG —— 缓存侧 _f 的删除判据（只存 JPG/WEBP 时必须保留原图等补 PNG）。"""
+    return "png" in saved_formats(px)
 
 
 def saved_files(px):
-    """只读：px 已保存的文件相对路径列表（不含目录，按 output 根解析）。"""
-    with _LOCK:
-        entry = _SAVED.get(px)
-        return list(entry.get("files") or []) if entry else []
+    """只读：px 已保存的文件相对路径列表（按 png → jpg → webp 顺序）。"""
+    return _flat_saved(saved_formats(px))
 
 
 def mark_saved(px, files, gid=""):
     """记账：px 已成功写进 output。files 为相对 output 根的文件名列表。
-    px 非法或 files 为空时静默忽略（不回滚调用方已完成的写盘）。"""
+    按扩展名合并进 formats（同一像素的不同格式各自累计，后补的格式不覆盖已有记录）；
+    .json 等旁路文件不入账。px 非法或 files 为空时静默忽略（不回滚调用方已完成的写盘）。"""
     if not isinstance(px, str) or not _VALID_PX.match(px):
         return
-    rel = [f for f in (files or []) if isinstance(f, str) and f]
+    rel = [f for f in (files or []) if isinstance(f, str) and f and not os.path.isabs(f)]
     if not rel:
         return
     gid = gid if isinstance(gid, str) and _VALID_GID.match(gid) else ""
     with _LOCK:
-        _SAVED[px] = {"files": rel[:4], "t": int(time.time()), "gid": gid}
+        entry = _SAVED.get(px) or {"formats": {}, "t": 0, "gid": ""}
+        formats = {k: list(v) for k, v in (entry.get("formats") or {}).items()}
+        for f in rel:
+            fmt = fmt_of(f)
+            if not fmt:
+                continue
+            bucket = formats.setdefault(fmt, [])
+            if f not in bucket and len(bucket) < 4:
+                bucket.append(f)
+        if not formats:
+            return
+        _SAVED[px] = {"formats": formats, "t": int(time.time()), "gid": gid}
         _trim_saved(_SAVED)
         _save_saved()
 
@@ -409,7 +497,8 @@ def retry_saved_full_cleanup():
             if not px:
                 continue
             entry = _SAVED.get(px)
-            if not entry or not _saved_abs_files(entry):
+            # 只有「已存过 PNG」才允许删缓存原图：只存了 JPG/WEBP 时要留着等补 PNG
+            if not entry or "png" not in _live_formats(entry):
                 continue
             if not (info.get("f") or os.path.isfile(_temp_full_path(gid))):
                 continue
@@ -550,7 +639,8 @@ def _png_metadata(pnginfo, prompt, extra_pnginfo, parameters=None):
             pnginfo.add_text(k, json.dumps(v))
 
 
-def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=True):
+def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=True,
+                store_preview=True):
     """单张图落盘为一组文件，返回 (gid, info)；失败返回 (None, None)。
     {gid}_p: 大图（≤1024，节点内显示；嵌 CivitAI 参数串——JPG 走 EXIF UserComment / PNG 走 tEXt）
     {gid}_t: 小图（≤160，缩略图条；不嵌元数据）
@@ -558,7 +648,9 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
              store_full=False（轻量模式）经会话级共享存储写官方 temp（重启即清），info 带 "tf"。
              两种模式都经 shared_temp_store 内容寻址：命中时在各自命名路径上硬链接落地
              （零拷贝，磁盘只占一份；与 ImageCompare 共享同一份索引）。两者右键都能
-             「保存 PNG 原图 / 保存 JPG」。"""
+             「保存 PNG 原图 / 保存 JPG」。
+    store_preview=False（只开 JPG/WEBP 自动保存）：不写 _p，只留 _t；info 带 "np"，
+    大图源改由 output 里已存的那份文件提供（见 po，由 refresh_preview_output 登记）。"""
     try:
         u8 = _to_u8(t)
         pil = _pil_of_u8(u8)
@@ -569,21 +661,25 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
         gid = f"{int(time.time() * 1000)}{random.randrange(10 ** 6):06d}"
         os.makedirs(CACHE_DIR, exist_ok=True)
         if ext == "png":
-            pi = PngInfo()
-            if not args.disable_metadata and parameters:
-                pi.add_text("parameters", parameters)
-            prev.save(_group_path(gid, ext, "preview"), "PNG", pnginfo=pi)
+            if store_preview:
+                pi = PngInfo()
+                if not args.disable_metadata and parameters:
+                    pi.add_text("parameters", parameters)
+                prev.save(_group_path(gid, ext, "preview"), "PNG", pnginfo=pi)
             thumb.save(_group_path(gid, ext, "thumb"), "PNG")
         else:
             # exif 为 None（无参数串/disable_metadata）时不要传 exif 参数——
             # 部分 Pillow 版本对 exif=None 会走 len(exif) 路径直接抛 TypeError
-            exif = _jpeg_exif(parameters)
-            kw = {"quality": JPEG_QUALITY}
-            if exif is not None:
-                kw["exif"] = exif
-            prev.save(_group_path(gid, ext, "preview"), "JPEG", **kw)
+            if store_preview:
+                exif = _jpeg_exif(parameters)
+                kw = {"quality": JPEG_QUALITY}
+                if exif is not None:
+                    kw["exif"] = exif
+                prev.save(_group_path(gid, ext, "preview"), "JPEG", **kw)
             thumb.save(_group_path(gid, ext, "thumb"), "JPEG", quality=JPEG_QUALITY)
         info = {"w": orig_w, "h": orig_h, "e": ext}
+        if not store_preview:
+            info["np"] = 1  # 无 _p：大图源在 output（po），由 refresh_preview_output 登记
         pnginfo = PngInfo()
         _png_metadata(pnginfo, prompt, extra_pnginfo, parameters)
 
@@ -611,6 +707,40 @@ def _save_group(t, prompt=None, extra_pnginfo=None, parameters=None, store_full=
     except Exception as e:
         print(f"[ImageCache] 警告：图片缓存落盘失败：{e}")
         return None, None
+
+
+def store_full_for_gid(gid, t, prompt=None, extra_pnginfo=None, parameters=""):
+    """给已存在的缓存组补写全分辨率原图 _f（自动保存 PNG 失败时的兜底）。
+    未写全图的原图组（f/tf 皆无）在补写成功后标 f=1；已有则直接返回 True。
+    与正常落盘同一条 write_png + 共享存储路径（同像素零拷贝）。失败只告警返回 False。"""
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        return False
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        if not info:
+            return False
+        path = _group_path(gid, info.get("e", "jpg"), "full")
+        if os.path.isfile(path):
+            if not info.get("f"):
+                info["f"] = 1
+                _save_index()
+            return True
+    try:
+        u8 = _to_u8(t)
+        pil = _pil_of_u8(u8)
+        pnginfo = PngInfo()
+        _png_metadata(pnginfo, prompt, extra_pnginfo, parameters)
+        save_shared_png(t, lambda: path,
+                        lambda p: write_png(p, u8, pil, pnginfo))
+    except Exception as e:
+        print(f"[ImageCache] 警告：补写缓存全分辨率原图失败（不影响已保存的 output）：{e}")
+        return False
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        if info is not None:
+            info["f"] = 1
+            _save_index()
+    return True
 
 
 def _drop_group(gid):
@@ -643,8 +773,9 @@ def _prune_pool():
 
 def drawer_items(key):
     """只读：某抽屉的条目清单（最新在前），供前端面板在加载工作流/重启后恢复显示。
-    条目 {gid, w, h, f?, tf?, sv?, sp?}——f=1 有永久全分辨率文件；tf=1 有会话级临时原图
-    （轻量模式）；sv=1 已保存进 output，sp=首个已保存文件的相对路径（展示用）。
+    条目 {gid, w, h, f?, tf?, sv?, sf?, sp?}——f=1 有永久全分辨率文件；tf=1 有会话级临时原图
+    （轻量模式）；sv=1 已保存进 output，sf=已保存的格式键（png/jpg/webp），
+    sp=首个已保存文件的相对路径（展示用）。
     tf 实时校验文件是否还在（temp 目录可能被系统/用户清理），不在则不下发该标记。"""
     key = _norm_key(key)
     with _LOCK:
@@ -661,14 +792,57 @@ def drawer_items(key):
                     it["f"] = 1
                 elif info.get("tf") and os.path.isfile(_temp_full_path(gid)):
                     it["tf"] = 1
+                # 大图源全缺（无 _p、output 里那份也没了、原图也没了）→ 标记失效，
+                # 前端打灰色角标并提供「清理失效条目」入口（绝不自动清理）
+                if preview_source(gid, info) is None:
+                    it["pv"] = 0
                 px = info.get("px")
-                if px and is_saved(px):
+                fmts = saved_formats(px) if px else {}
+                if fmts:
                     it["sv"] = 1
-                    files = saved_files(px)
+                    # 按格式下发（判重口径 = 像素 + 格式）：前端据此显示「已存 png/jpg」并判断可否补写
+                    it["sf"] = [f for f in _SAVED_FORMATS if f in fmts]
+                    files = _flat_saved(fmts)
                     if files:
                         it["sp"] = files[0]
                 out.append(it)
         return out
+
+
+def count_broken_previews(key):
+    """某抽屉里「大图源已失效」的条目数（只统计，不清理）。dry-run 用。"""
+    key = _norm_key(key)
+    with _LOCK:
+        ids = list(_INDEX["drawers"].get(key) or [])
+        return sum(1 for g in ids
+                   if preview_source(g, _INDEX["groups"].get(g) or {}) is None)
+
+
+def cleanup_broken_previews(key):
+    """清理某抽屉里大图源已失效的条目（用户点「清理失效条目」并确认后才调用）。
+    只从该抽屉摘除；不再被任何抽屉引用的组整组淘汰（含缩略图），仍被别处引用的保留。
+    绝不自动静默清理（history_max/池上限/清理未引用都不会动这些条目）。返回清理条数。"""
+    key = _norm_key(key)
+    removed = 0
+    with _LOCK:
+        ids = list(_INDEX["drawers"].get(key) or [])
+        keep = []
+        for g in ids:
+            info = _INDEX["groups"].get(g)
+            if info and preview_source(g, info) is None:
+                removed += 1
+                continue
+            keep.append(g)
+        if removed:
+            _INDEX["drawers"][key] = keep
+            referenced = set()
+            for arr in _INDEX["drawers"].values():
+                referenced.update(arr)
+            for g in ids:
+                if g not in keep and g not in referenced:
+                    _drop_group(g)
+            _save_index()
+    return removed
 
 
 def clear_drawer(key):
@@ -682,23 +856,97 @@ def clear_drawer(key):
         return existed
 
 
+def preview_source(gid, info=None):
+    """该组「大图」的可用源：_p → output 里 po 指向的已存文件 → 全分辨率 _f/_tf。
+    只开 JPG/WEBP 自动保存的组没有 _p，大图就靠 output 那份文件；
+    都没有返回 None（前端据此打失效角标、面板据此统计可清理条目）。"""
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        return None
+    if info is None:
+        with _LOCK:
+            info = _INDEX["groups"].get(gid)
+    if not info:
+        return None
+    path = _group_path(gid, info.get("e", "jpg"), "preview")
+    if os.path.isfile(path):
+        return path
+    po = info.get("po")
+    cand = saved_abs_path(po) if po else None
+    if cand and os.path.isfile(cand):
+        return cand
+    if info.get("np"):
+        # 只开 JPG/WEBP 自动保存的组：大图源就是 output 里那份已存文件。
+        # 它不在了就如实标失效（不拿 _f 顶替，否则用户永远看不到“源缺失”状态）。
+        return None
+    full = _group_path(gid, info.get("e", "jpg"), "full")
+    if os.path.isfile(full):
+        return full
+    if info.get("tf"):
+        tmp = _temp_full_path(gid)
+        if os.path.isfile(tmp):
+            return tmp
+    return None
+
+
+def saved_source(gid, fmts=("png", "jpg", "webp")):
+    """该组在 output 里已存的文件绝对路径（按 fmts 顺序优先，文件必须仍在）；无则 None。
+    用于「缓存无 _f 时」的下载兜底——缓存优先、output 兜底，绝不反过来。"""
+    info = group_info(gid)
+    if not info:
+        return None
+    px = info.get("px")
+    have = saved_formats(px) if px else {}
+    for fmt in fmts:
+        for rel in have.get(fmt) or []:
+            path = saved_abs_path(rel)
+            if path and os.path.isfile(path):
+                return path
+    return None
+
+
+def refresh_preview_output(gid):
+    """给「没有 _p」的组登记大图源：output 里已存的文件（png → jpg → webp 优先）。
+    只在 info 带 np（只开 JPG/WEBP 自动保存）时生效；返回登记的相对路径或 None。"""
+    if not isinstance(gid, str) or not _VALID_GID.match(gid):
+        return None
+    with _LOCK:
+        info = _INDEX["groups"].get(gid)
+        if not info or not info.get("np"):
+            return None
+        px = info.get("px")
+        have = saved_formats(px) if px else {}
+        rel = None
+        for fmt in ("png", "jpg", "webp"):
+            if have.get(fmt):
+                rel = have[fmt][0]
+                break
+        if not rel:
+            return None
+        if info.get("po") != rel:
+            info["po"] = rel
+            _save_index()
+        return rel
+
+
 def group_file(gid, kind):
     """只读：取某组的文件绝对路径（不存在/非法 gid 返回 None），供 view/download/reveal 路由用。
     kind: preview（默认）/ thumb / full（全分辨率 PNG，右键保存用——完整模式取永久 _f，
-    轻量模式回退取官方 temp 里的会话级临时原图）。"""
+    轻量模式回退取官方 temp 里的会话级临时原图）。kind=preview 且无 _p 时按
+    preview_source 的顺序兜底（output 里已存文件 → _f/_tf）。"""
     if not isinstance(gid, str) or not _VALID_GID.match(gid):
         return None
     if kind not in ("preview", "thumb", "full"):
         kind = "preview"
     with _LOCK:
         info = _INDEX["groups"].get(gid)
-        if not info:
-            return None
-        path = _group_path(gid, info.get("e", "jpg"), kind)
-        tf = info.get("tf")
+    if not info:
+        return None
+    if kind == "preview":
+        return preview_source(gid, info)
+    path = _group_path(gid, info.get("e", "jpg"), kind)
     if os.path.isfile(path):
         return path
-    if kind == "full" and tf:
+    if kind == "full" and info.get("tf"):
         # 轻量模式：文件恒在 {gid}_f.png 派生路径（共享存储硬链接也落在这里）
         path = _temp_full_path(gid)
         return path if os.path.isfile(path) else None
@@ -707,10 +955,11 @@ def group_file(gid, kind):
 
 def full_to_jpg(gid, quality=95):
     """把某组的全分辨率 PNG（完整模式 _f 或轻量模式 temp 临时原图）即时转码为 JPG 字节流
-    （不落盘、无额外缓存）。参数串从 PNG tEXt 取出并嵌进 EXIF UserComment（CivitAI 读取点，
-    与保存元数据节点同约定）；alpha 通道随 convert("RGB") 自然丢弃（JPEG 不支持透明）。
-    返回 bytes；图组不存在/无原图/转码失败返回 None。"""
-    path = group_file(gid, "full")
+    （不落盘、无额外缓存）。缓存优先、output 兜底：没有 _f 时才用 output 里已存的 PNG 当源
+    （只开 JPG/WEBP 自动保存且之后补了 PNG 的情况）。参数串从 PNG tEXt 取出并嵌进
+    EXIF UserComment（CivitAI 读取点，与保存元数据节点同约定）；alpha 通道随 convert("RGB")
+    自然丢弃（JPEG 不支持透明）。返回 bytes；图组不存在/无源/转码失败返回 None。"""
+    path = group_file(gid, "full") or saved_source(gid, ("png",))
     if not path:
         return None
     try:
@@ -879,7 +1128,7 @@ def prefix_snapshot(info):
 
 def cache_image_batch(image, key=-1, cap=DEFAULT_HISTORY_MAX, store_full=True,
                       prompt=None, extra_pnginfo=None, parameters="",
-                      save_info=None, owner_id=None):
+                      save_info=None, owner_id=None, store_preview=True):
     """把一批图写进缓存抽屉（供预览节点与整合节点共用）。
 
     行为与旧 execute 完全一致：进循环前按 cap 预截断 → 逐张查抽屉像素去重
@@ -921,7 +1170,8 @@ def cache_image_batch(image, key=-1, cap=DEFAULT_HISTORY_MAX, store_full=True,
                     per_image.append((hit, ph))
                     continue
         gid, info = _save_group(t_i, prompt, extra_pnginfo, parameters,
-                                store_full=bool(store_full))
+                                store_full=bool(store_full),
+                                store_preview=bool(store_preview))
         if gid:
             if ph is not None:
                 info["px"] = ph
