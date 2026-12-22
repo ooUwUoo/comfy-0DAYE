@@ -217,7 +217,7 @@ function mergeStrList(local, remote, cap, maxLen) {
 
 function loadPrefixState() {
     if (!prefixStatePromise) {
-        prefixStatePromise = fetch(PREFIX_STATE_URL)
+        prefixStatePromise = app.api.fetchApi(PREFIX_STATE_URL)
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => {
                 if (d && Array.isArray(d.history) && Array.isArray(d.templates)) {
@@ -253,7 +253,7 @@ function loadPrefixState() {
 // 持久化（失败静默：后端路由不可用时退化为内存态，不影响面板使用）
 function persistPrefixState() {
     try {
-        fetch(PREFIX_STATE_URL, {
+        app.api.fetchApi(PREFIX_STATE_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
