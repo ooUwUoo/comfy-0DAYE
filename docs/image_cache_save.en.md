@@ -87,7 +87,7 @@ Three entry points, acting on the current main image or the right-clicked thumbn
 
 Saving uses the node configuration **at click time**: prefix/subfolder, placeholders, formats (PNG plus optional JPEG/WEBP), quality, parameter/LoRA/workflow embedding, standalone JSON and sanitization. The core increments same-name counters automatically, so existing files are never overwritten.
 
-The right-click **Download JPG (browser save)** transcode also uses this node's `quality` widget (the same menu item on the base preview node has no such widget and stays at 95). The download extension follows the actual bytes of the response (the preview fallback may be `.jpg`), so JPEG bytes are never named `.png`.
+The right-click **Download JPG (browser save)** transcode also uses this node's `quality` widget (the same menu item on the base preview node has no such widget and uses a fixed quality of 90, matching the JPG its **Save this** writes). The download extension follows the actual bytes of the response (the preview fallback may be `.jpg`), so JPEG bytes are never named `.png`.
 
 ## Deduplication
 

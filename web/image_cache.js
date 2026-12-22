@@ -29,13 +29,14 @@ function isSaveNode(node) {
 // 正在保存的 gid：点击后立即禁用按钮直到返回，避免连点并发写两份
 const savingGids = new Set();
 // 旧预览节点没有保存参数控件（filename_prefix/save_png/extra_format/quality/embed_* 全缺）：
-// 「保存这张」固定用官方默认口径 —— 与后端 image_cache_save._DEFAULTS 逐字段对齐
-// （ComfyUI 前缀 + PNG + JPEG q85 + CivitAI 元数据）。显式全字段下发，避免前后端默认值漂移。
+// 「保存这张」固定用官方默认口径 —— 与后端 image_cache_save._DEFAULTS 对齐
+// （ComfyUI 前缀 + PNG + JPEG + CivitAI 元数据），只有 JPG 画质固定 90
+// （高于整合节点默认 85）。显式全字段下发，避免前后端默认值漂移。
 const PREVIEW_SAVE_CFG = Object.freeze({
   prefix: "ComfyUI",
   save_png: true,
   extra_format: "JPEG",
-  quality: 85,
+  quality: 90,
   mode: "CivitAI 元数据",
   embed_parameters: true,
   embed_lora: true,
@@ -213,7 +214,7 @@ function viewURL(id, kind) {
 }
 
 // 原图下载 URL（fmt=png 直接回传全分辨率 PNG；fmt=jpg 后端即时转码，含 CivitAI 参数串）。
-// quality 只有整合节点传（读自己的 quality 控件）；旧预览节点不传 → 后端保持 95。
+// quality 整合节点读自己的 quality 控件；旧预览节点没有该控件 → 固定 90（与「保存这张」一致）。
 function downloadURL(id, fmt, quality) {
   const q = `id=${encodeURIComponent(id)}&fmt=${fmt}` + (quality > 0 ? `&quality=${quality}` : "");
   return app.api?.apiURL
@@ -676,8 +677,8 @@ async function copyImage(p, it) {
 //      preview=预览图兜底（原图已失效时，如重启后轻量模式历史）
 async function saveImage(p, it, fmt) {
   try {
-    // JPG 转码画质：整合节点按自己的 quality 控件；旧预览节点没有该控件 → 不传（后端 95）
-    const quality = isSaveNode(p.node) ? Math.round(Number(widgetValue(p.node, "quality", 85))) : 0;
+    // JPG 转码画质：整合节点按自己的 quality 控件；旧预览节点没有该控件 → 固定 90
+    const quality = isSaveNode(p.node) ? Math.round(Number(widgetValue(p.node, "quality", 85))) : 90;
     const r = await fetch(downloadURL(it.gid, fmt, quality));
     if (!r.ok) {
       // 缓存原图、output 已存文件、预览图三处都拿不到源时后端回 404 —— 给明确提示，不静默

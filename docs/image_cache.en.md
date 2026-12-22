@@ -57,7 +57,7 @@ The node is registered as an output node: **it runs and records even when its ou
 
 The **Save this** button at the top-right of the main preview (and the same entry in the right-click menu) writes the current image into `output/` using the save node's rules — it goes through the **same backend save path** as [Image Cache Preview & Save](image_cache_save.en.md): write the files, record them per **pixel + format**, then reclaim the cached `_p` large image (the preview and downloads switch to the file in `output/`) and drop `_f` once that pixel has PNG saved.
 
-This node has no save widgets (`filename_prefix` / `save_png` / `extra_format` / `quality` / `embed_*` are all absent), so saving uses the official defaults: **prefix `ComfyUI` + PNG + JPEG (quality 85) + CivitAI metadata** (parameter string and LoRA embedded, sanitization on, no workflow JSON) — identical to the defaults of `0DAYE_ImageCacheSave`. To change prefix/formats/quality, use the combined node instead.
+This node has no save widgets (`filename_prefix` / `save_png` / `extra_format` / `quality` / `embed_*` are all absent), so saving uses the official defaults: **prefix `ComfyUI` + PNG + JPEG (quality fixed at 90) + CivitAI metadata** (parameter string and LoRA embedded, sanitization on, no workflow JSON) — apart from the fixed JPG quality of 90, identical to the defaults of `0DAYE_ImageCacheSave`. To change prefix/formats/quality, use the combined node instead.
 
 | State | Meaning |
 |---|---|
@@ -79,7 +79,7 @@ Right-click the **main preview** or **any thumbnail** for the same actions as th
 | Open Image | Open the **original** (full-resolution PNG) in a new tab | Open the 1024px preview |
 | Copy Image | Copy the **original** to the clipboard | Copy the preview |
 | Download PNG (browser save) | Download the **original PNG with prompt/workflow metadata embedded (drag back into ComfyUI to restore the workflow)** | Falls back to the 1024px preview (file name gets `_preview`, extension follows the real bytes — possibly `.jpg`) |
-| Download JPG (browser save) | **Transcode the original to JPG on the fly** (quality 95, CivitAI parameter string in EXIF) | Same fallback |
+| Download JPG (browser save) | **Transcode the original to JPG on the fly** (quality fixed at 90, CivitAI parameter string in EXIF) | Same fallback |
 | Save to output directory (writes into `output/`) | Writes into `output/` and records it; becomes **Reveal saved file** once every format is saved | — (not shown when no source is usable) |
 | Reveal in Explorer | Locate and select the cache file in the file manager (prefers the original, falls back to the preview) | Same |
 
