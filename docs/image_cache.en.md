@@ -2,7 +2,7 @@
 
 [中文](image_cache.zh-CN.md) | [Back to home](../README.md)
 
-A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node. For the combined "preview + one-click save to `output/`" form, see [Image Cache Preview & Save](image_cache_save.en.md) (node `0DAYE_ImageCacheSave`). This node is a **base node** (preview only) and remains fully supported.
+A preview node with history: every image flowing through it is archived automatically, a thumbnail strip under the main preview lets you look back, and clicking a thumbnail switches the main view. The number of visible thumbnails adapts to the node width, with page/first/last and previous/next-image buttons. The `image` output passes the input through unchanged, so the node can sit anywhere between the sampler and a save node. A **Save this** button at the top-right of the main preview writes the current image into `output/` using the official defaults (prefix `ComfyUI`, PNG + JPG). For the combined form with configurable prefix/formats/quality, see [Image Cache Preview & Save](image_cache_save.en.md) (node `0DAYE_ImageCacheSave`). This node is a **base node** and remains fully supported.
 
 **Category:** `0DAYE`
 
@@ -25,7 +25,7 @@ The node is registered as an output node: **it runs and records even when its ou
 
 ```
 ┌───────────────────────┐
-│                       │
+│               [Save this]│  ← floating button, top-right of the main preview
 │     main preview      │  ← resizes with the node (min ~160px)
 │                3/100 │  ← corner badge: index / total; shows "· full" when the cap is reached
 ├───────────────────────┤
@@ -53,6 +53,23 @@ The node is registered as an output node: **it runs and records even when its ou
 
 **Direction of Prev / Next**: the strip is a timeline (**newest left, oldest right**, the newest image is leftmost), so "Prev" means a newer image (to the left) and "Next" means an older image (to the right). Buttons grey out at both ends.
 
+## Save this image (writes into `output/`)
+
+The **Save this** button at the top-right of the main preview (and the same entry in the right-click menu) writes the current image into `output/` using the save node's rules — it goes through the **same backend save path** as [Image Cache Preview & Save](image_cache_save.en.md): write the files, record them per **pixel + format**, then reclaim the cached `_p` large image (the preview and downloads switch to the file in `output/`) and drop `_f` once that pixel has PNG saved.
+
+This node has no save widgets (`filename_prefix` / `save_png` / `extra_format` / `quality` / `embed_*` are all absent), so saving uses the official defaults: **prefix `ComfyUI` + PNG + JPEG (quality 85) + CivitAI metadata** (parameter string and LoRA embedded, sanitization on, no workflow JSON) — identical to the defaults of `0DAYE_ImageCacheSave`. To change prefix/formats/quality, use the combined node instead.
+
+| State | Meaning |
+|---|---|
+| `Save this` | Nothing saved for this pixel yet; clicking writes PNG + JPG |
+| `Saving…` | Request in flight (button disabled to prevent double writes) |
+| `Saved` | Every format in play is already saved; clicking now reveals the file in Explorer |
+| `Add jpg` / `Add webp` | Only some formats exist; clicking writes just the missing ones and never overwrites |
+
+- After saving, thumbnails show a green "saved" dot and the badge appends "saved png/jpg"; these marks are node-type independent and survive restarts.
+- Different from the right-click **Download PNG / Download JPG (browser save)** items: those only download to your machine — they never write `output/` and never record anything.
+- The **Clean invalid / Clean unreferenced** control-bar buttons remain exclusive to the combined node (avoiding deletion of cache files shared across nodes).
+
 ## Right-click menu
 
 Right-click the **main preview** or **any thumbnail** for the same actions as the native preview node (applied to the image under the cursor):
@@ -61,11 +78,14 @@ Right-click the **main preview** or **any thumbnail** for the same actions as th
 |---|---|---|
 | Open Image | Open the **original** (full-resolution PNG) in a new tab | Open the 1024px preview |
 | Copy Image | Copy the **original** to the clipboard | Copy the preview |
-| Download PNG (browser save) | Download the **original PNG with prompt/workflow metadata embedded (drag back into ComfyUI to restore the workflow)** | — (falls back to "Save Image" for the preview) |
-| Download JPG (browser save) | **Transcode the original to JPG on the fly** (quality 95, CivitAI parameter string in EXIF) | — (same fallback) |
+| Download PNG (browser save) | Download the **original PNG with prompt/workflow metadata embedded (drag back into ComfyUI to restore the workflow)** | Falls back to the 1024px preview (file name gets `_preview`, extension follows the real bytes — possibly `.jpg`) |
+| Download JPG (browser save) | **Transcode the original to JPG on the fly** (quality 95, CivitAI parameter string in EXIF) | Same fallback |
+| Save to output directory (writes into `output/`) | Writes into `output/` and records it; becomes **Reveal saved file** once every format is saved | — (not shown when no source is usable) |
 | Reveal in Explorer | Locate and select the cache file in the file manager (prefers the original, falls back to the preview) | Same |
 
 **Saved images are CivitAI-readable in both formats**: the PNG original uses the tEXt `parameters` block, the JPG uses EXIF UserComment — both carry the A1111-format parameter string (positive/negative prompts, Steps/Sampler/CFG/Seed/size/model/LoRA hashes), exactly CivitAI's reading points. The PNG original additionally carries prompt/workflow for workflow restore.
+
+**Two details about source and extension**: when downloading PNG falls back to the already-saved file in `output/` (cache original gone), the message only states the source instead of claiming workflow metadata (embedding depends on the save settings used back then); for the preview fallback the file extension follows the actual bytes of the response (`_p` is a JPG when the image has no alpha), so you no longer get JPEG bytes named `.png`.
 
 ## Full / lightweight mode
 

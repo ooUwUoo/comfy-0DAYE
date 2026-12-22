@@ -28,6 +28,29 @@ function isSaveNode(node) {
 }
 // 正在保存的 gid：点击后立即禁用按钮直到返回，避免连点并发写两份
 const savingGids = new Set();
+// 旧预览节点没有保存参数控件（filename_prefix/save_png/extra_format/quality/embed_* 全缺）：
+// 「保存这张」固定用官方默认口径 —— 与后端 image_cache_save._DEFAULTS 逐字段对齐
+// （ComfyUI 前缀 + PNG + JPEG q85 + CivitAI 元数据）。显式全字段下发，避免前后端默认值漂移。
+const PREVIEW_SAVE_CFG = Object.freeze({
+  prefix: "ComfyUI",
+  save_png: true,
+  extra_format: "JPEG",
+  quality: 85,
+  mode: "CivitAI 元数据",
+  embed_parameters: true,
+  embed_lora: true,
+  embed_workflow: false,
+  save_workflow_json: false,
+  sanitize: true,
+  positive_node_id: -1,
+  negative_node_id: -1,
+  sampler_node_id: -1,
+  seed_override: -1,
+  steps_override: -1,
+  model_node_id: -1,
+  lora_node_id: -1,
+  lora_override: "",
+});
 const THUMB_W = 56; // 缩略图边长（px）
 const THUMB_H = 56;
 const THUMB_GAP = 4; // 缩略图间距
@@ -124,7 +147,7 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
     .od-icp-badge{position:absolute;right:4px;bottom:4px;padding:0 5px;border-radius:3px;
       background:rgba(12,12,16,.72);color:#cfcfd6;font-size:11px;line-height:16px;display:none;
       pointer-events:none;}
-    /* 一键保存（仅整合节点显示）：大图右上角浮动按钮 + 自动保存角标 */
+    /* 一键保存（两个节点都有）：大图右上角浮动按钮 + 整合节点的自动保存角标 */
     .od-icp-save{position:absolute;right:4px;top:4px;display:none;z-index:4;
       border:1px solid #4a4a55;background:rgba(30,30,36,.9);color:#cfcfd6;border-radius:3px;
       padding:0 8px;font-size:11px;height:22px;line-height:20px;cursor:pointer;
@@ -189,9 +212,10 @@ function viewURL(id, kind) {
     : `/comfy_0DAYE/image_cache/view?${q}`;
 }
 
-// 原图下载 URL（fmt=png 直接回传全分辨率 PNG；fmt=jpg 后端即时转码，含 CivitAI 参数串）
-function downloadURL(id, fmt) {
-  const q = `id=${encodeURIComponent(id)}&fmt=${fmt}`;
+// 原图下载 URL（fmt=png 直接回传全分辨率 PNG；fmt=jpg 后端即时转码，含 CivitAI 参数串）。
+// quality 只有整合节点传（读自己的 quality 控件）；旧预览节点不传 → 后端保持 95。
+function downloadURL(id, fmt, quality) {
+  const q = `id=${encodeURIComponent(id)}&fmt=${fmt}` + (quality > 0 ? `&quality=${quality}` : "");
   return app.api?.apiURL
     ? app.api.apiURL(`/comfy_0DAYE/image_cache/download?${q}`)
     : `/comfy_0DAYE/image_cache/download?${q}`;
@@ -211,7 +235,8 @@ function makeDom() {
   const empty = document.createElement("div");
   empty.className = "od-icp-empty";
   empty.textContent = "执行后显示图像";
-  // 一键保存按钮与「自动保存：开」角标只在整合节点显示（旧预览节点保持原样）
+  // 一键保存按钮：两个节点都显示（旧预览节点按固定默认配置保存）；
+  // 「自动保存：开」角标只在整合节点显示
   const saveBtn = document.createElement("button");
   saveBtn.type = "button";
   saveBtn.className = "od-icp-save";
@@ -350,11 +375,18 @@ function savedFormats(it) {
   return it?.sv ? ["png"] : [];
 }
 
+// 保存配置的唯一来源：整合节点读自己的 widget；旧预览节点没有这些控件 → 用固定默认。
+// 按钮文案（已保存/补存 xxx）、右键项、POST 请求体全部经它取值，保证三处口径一致。
+function saveCfgOf(node) {
+  return isSaveNode(node) ? collectSaveCfg(node) : PREVIEW_SAVE_CFG;
+}
+
 // 当前开关涉及哪些格式：与后端 wanted_formats 同口径（save_png + extra_format）
 function wantedFormats(node) {
+  const cfg = saveCfgOf(node);
   const out = [];
-  if (widgetValue(node, "save_png", true)) out.push("png");
-  const extra = String(widgetValue(node, "extra_format", "JPEG") || "");
+  if (cfg.save_png) out.push("png");
+  const extra = String(cfg.extra_format || "");
   if (extra.startsWith("JPEG")) out.push("jpg");
   else if (extra.startsWith("WEBP")) out.push("webp");
   return out;
@@ -370,14 +402,10 @@ function savedLabel(it) {
   return sf.length ? `已存 ${sf.join("/")}` : "";
 }
 
-// 一键保存按钮 / 自动保存角标（仅整合节点）：状态以后端 sf/sp 为准，按格式区分
+// 一键保存按钮 / 自动保存角标：按钮两个节点都有（旧预览节点按固定默认配置保存），
+// 角标只属于整合节点。状态以后端 sf/sp 为准，按格式区分。
 function updateSaveButton(p, it) {
   if (!p.saveBtn || !p.autoChip) return;
-  if (!isSaveNode(p.node)) {
-    p.saveBtn.style.display = "none";
-    p.autoChip.style.display = "none";
-    return;
-  }
   const have = savedFormats(it);
   const missing = missingFormats(p.node, it);
   const hasFullRes = hasFull(it);
@@ -411,7 +439,9 @@ function updateSaveButton(p, it) {
         : (previewOnly ? "；将使用 1024 预览图，画质低于原图"
           : "；原图取自 output 里已保存的 PNG"));
   }
-  p.autoChip.style.display = widgetValue(p.node, "save_to_disk", false) ? "block" : "none";
+  // 自动保存角标只属于整合节点（旧预览节点没有 save_to_disk 控件）
+  p.autoChip.style.display = isSaveNode(p.node) && widgetValue(p.node, "save_to_disk", false)
+    ? "block" : "none";
 }
 
 function widgetValue(node, name, def) {
@@ -646,7 +676,9 @@ async function copyImage(p, it) {
 //      preview=预览图兜底（原图已失效时，如重启后轻量模式历史）
 async function saveImage(p, it, fmt) {
   try {
-    const r = await fetch(downloadURL(it.gid, fmt));
+    // JPG 转码画质：整合节点按自己的 quality 控件；旧预览节点没有该控件 → 不传（后端 95）
+    const quality = isSaveNode(p.node) ? Math.round(Number(widgetValue(p.node, "quality", 85))) : 0;
+    const r = await fetch(downloadURL(it.gid, fmt, quality));
     if (!r.ok) {
       // 缓存原图、output 已存文件、预览图三处都拿不到源时后端回 404 —— 给明确提示，不静默
       throw new Error(r.status === 404
@@ -654,14 +686,24 @@ async function saveImage(p, it, fmt) {
         : `HTTP ${r.status}`);
     }
     const blob = await r.blob();
-    // 后端用 X-0DAYE-Source 标明来源：preview = 1024 预览图（画质低于原图）
-    const fromPreview = r.headers.get("x-0daye-source") === "preview";
-    const ext = fmt;
-    const msg = fromPreview
-      ? `已下载${fmt.toUpperCase()}（1024 预览图，画质低于原图）`
-      : (fmt === "png"
-        ? "已下载 PNG 原图（含工作流元数据）"
-        : "已下载 JPG（含 CivitAI 参数串）");
+    // 后端用 X-0DAYE-Source 标明来源（full=缓存原图 / saved=output 里已存那份 /
+    // preview=1024 预览图），X-0DAYE-Ext 给出实际字节的扩展名 ——
+    // fmt=png 落到 _p 兜底那档时文件本体可能是 jpg，扩展名必须按真实类型给。
+    const source = String(r.headers.get("x-0daye-source") || "").toLowerCase();
+    const ext = String(r.headers.get("x-0daye-ext") || fmt || "png").toLowerCase();
+    const fromPreview = source === "preview";
+    const up = ext.toUpperCase();
+    let msg;
+    if (fromPreview) {
+      msg = `已下载${up}（1024 预览图，画质低于原图）`;
+    } else if (source === "saved") {
+      // output 里那份是保存节点写的：是否含 workflow 取决于当时的保存设置，不替它承诺
+      msg = `已下载${up}（output 里已保存的那份）`;
+    } else if (ext === "png") {
+      msg = "已下载 PNG 原图（含工作流元数据）";
+    } else {
+      msg = `已下载${up}（原图即时转码，含 CivitAI 参数串）`;
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -708,7 +750,7 @@ async function saveToOutput(p, it) {
   if (!it?.gid || savingGids.has(it.gid)) return;
   savingGids.add(it.gid);
   render(p); // 立即进入「保存中…」并禁用，连点不会发第二个请求
-  const payload = { id: it.gid, ...collectSaveCfg(p.node) };
+  const payload = { id: it.gid, ...saveCfgOf(p.node) };
   try {
     const r = await app.api.fetchApi("/comfy_0DAYE/image_cache/save", {
       method: "POST",
@@ -989,19 +1031,18 @@ function openContextMenu(p, ev, it) {
       }
     }
   }
-  if (isSaveNode(p.node)) {
-    // 整合节点：当前开关的格式全存过 → 资源管理器定位；缺格式 → 走保存/补写。
-    // 不再把「查看已保存位置」接到保存流程上（那只会再走一次判重，用户看不到任何动作）。
-    const missing = missingFormats(p.node, it);
-    if (savedFormats(it).length && missing.length === 0) {
-      addItem("查看已保存位置", () => revealSaved(p, it),
-        "在资源管理器里定位 output 中那份已保存文件（不重新保存）");
-    } else {
-      addItem(missing.length && savedFormats(it).length
-        ? `补存 ${missing.join("/")} 到输出目录`
-        : "保存到输出目录（写入 output）", () => saveToOutput(p, it),
-      "按本节点的保存设置写进 output 并记账（与浏览器下载不同）");
-    }
+  // 两个节点都给「写入 output」入口：大图右上角按钮只作用于当前大图，右键可作用于任意缩略图。
+  // 当前格式全存过 → 资源管理器定位；缺格式 → 走保存/补写（旧预览节点按固定默认配置）。
+  // 不再把「查看已保存位置」接到保存流程上（那只会再走一次判重，用户看不到任何动作）。
+  const missing = missingFormats(p.node, it);
+  if (savedFormats(it).length && missing.length === 0) {
+    addItem("查看已保存位置", () => revealSaved(p, it),
+      "在资源管理器里定位 output 中那份已保存文件（不重新保存）");
+  } else {
+    addItem(missing.length && savedFormats(it).length
+      ? `补存 ${missing.join("/")} 到输出目录`
+      : "保存到输出目录（写入 output）", () => saveToOutput(p, it),
+    "按本节点的保存设置写进 output 并记账（与浏览器下载不同）");
   }
   addItem("打开图片路径", () => revealImage(it));
   document.body.appendChild(menu);
@@ -1040,7 +1081,8 @@ function applyRootH(p) {
 // —— 交互绑定 ——
 function bindEvents(node, p) {
   const st = p.state;
-  // 大图右上角「保存这张」（仅整合节点可见；已保存时只提示路径，不再请求）
+  // 大图右上角「保存这张」（两个节点都有；旧预览节点用固定默认配置）；
+  // 已保存时只提示路径，不再请求
   if (p.saveBtn) {
     p.saveBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     p.saveBtn.addEventListener("click", (ev) => {

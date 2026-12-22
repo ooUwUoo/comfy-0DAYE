@@ -607,52 +607,64 @@ async def _image_cache_view_route(request):
 #      文件名带 _preview，前端据此提示画质；
 #   ③ 都没有 → 404，前端给明确提示，不静默。
 # fmt=png 直接回传 PNG 字节；fmt=jpg：已存 jpg/webp 原样回传，PNG 源即时转码（不落盘）。
+# quality（可选，1–100）：整合节点按自己的 quality 控件传入；旧预览节点不传 → 95。
+# 响应头 X-0DAYE-Ext = 实际字节的扩展名：fmt=png 落到 _p 兜底那档时 _p 本体可能是 jpg，
+# 前端必须按它决定下载文件名后缀（不能写死 .png）。
 @PromptServer.instance.routes.get("/comfy_0DAYE/image_cache/download")
 async def _image_cache_download_route(request):
     gid = request.query.get("id", "")
     # gid 合法性由 group_file/full_to_jpg 内部校验；这里再净化一次用于文件名（防引号破坏 header）
     safe_gid = re.sub(r"[^0-9A-Za-z_-]", "", gid)[:64] or "image"
+    try:
+        quality = max(1, min(100, int(request.query.get("quality", "") or 95)))
+    except (TypeError, ValueError):
+        quality = 95
 
-    def _hdrs(name, source):
+    def _hdrs(name, source, ext):
         return {"Content-Disposition": f'attachment; filename="{name}"',
-                "X-0DAYE-Source": source}
+                "X-0DAYE-Source": source,
+                "X-0DAYE-Ext": ext}
 
     if request.query.get("fmt", "png") == "jpg":
-        data = _image_cache_full_to_jpg(gid)  # 缓存 _f 优先；无 _f 时内部回退 output 已存 PNG
+        data = _image_cache_full_to_jpg(gid, quality)  # 缓存 _f 优先；无 _f 时内部回退 output 已存 PNG
         if data is not None:
             return web.Response(
                 body=data, content_type="image/jpeg",
-                headers=_hdrs(f"0DAYE_cache_{safe_gid}.jpg", "full"))
+                headers=_hdrs(f"0DAYE_cache_{safe_gid}.jpg", "full", "jpg"))
         # 没有缓存原图、也没有已存 PNG → 用 output 里已存的 jpg/webp 原样回传
         src = _image_cache_saved_source(gid, ("jpg", "webp"))
         if src:
-            ext = os.path.splitext(src)[1].lower()
+            ext = os.path.splitext(src)[1].lstrip(".").lower() or "jpg"
             return web.FileResponse(
-                src, headers=_hdrs(f"0DAYE_cache_{safe_gid}{ext}", "saved"))
+                src, headers=_hdrs(f"0DAYE_cache_{safe_gid}.{ext}", "saved", ext))
         # 最后一档：_p 预览图（能渲染就能下载，文件名与响应头都标明是预览来源）
         prev = _image_cache_group_file(gid, "preview")
         if prev:
             if prev.lower().endswith(".png"):
-                data = _image_cache_png_to_jpg(prev)
+                data = _image_cache_png_to_jpg(prev, quality)
                 if data is not None:
                     return web.Response(
                         body=data, content_type="image/jpeg",
-                        headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview.jpg", "preview"))
-            ext = os.path.splitext(prev)[1].lower() or ".jpg"
+                        headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview.jpg", "preview", "jpg"))
+            ext = os.path.splitext(prev)[1].lstrip(".").lower() or "jpg"
             return web.FileResponse(
-                prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview{ext}", "preview"))
+                prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview.{ext}", "preview", ext))
         raise web.HTTPNotFound()
-    path = _image_cache_group_file(gid, "full") \
-        or _image_cache_saved_source(gid, ("png",))
+    path = _image_cache_group_file(gid, "full")
+    source = "full"
+    if not path:
+        # 缓存侧没有原图（自动保存开/已回收）→ output 里已存的那份，来源如实标 saved
+        path = _image_cache_saved_source(gid, ("png",))
+        source = "saved"
     if path:
         return web.FileResponse(
-            path, headers=_hdrs(f"0DAYE_cache_{safe_gid}.png", "full"))
+            path, headers=_hdrs(f"0DAYE_cache_{safe_gid}.png", source, "png"))
     prev = _image_cache_group_file(gid, "preview")
     if prev:
-        # 没有 PNG 原图时回传预览图本体（可能是 jpg），扩展名保持真实格式
-        ext = os.path.splitext(prev)[1].lower() or ".jpg"
+        # 没有 PNG 原图时回传预览图本体（可能本就是 jpg，扩展名按真实类型给）
+        ext = os.path.splitext(prev)[1].lstrip(".").lower() or "jpg"
         return web.FileResponse(
-            prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview{ext}", "preview"))
+            prev, headers=_hdrs(f"0DAYE_cache_{safe_gid}_preview.{ext}", "preview", ext))
     raise web.HTTPNotFound()
 
 
