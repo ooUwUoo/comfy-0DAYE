@@ -1943,6 +1943,28 @@ def iter_running(prompt_queue):
             yield v
 
 
+def _delete_pending_item(prompt_queue, prompt_id):
+    """按 prompt_id 删一个 pending 项，兼容各版本 delete_queue_item 的签名。
+
+    ComfyUI 现在要求传「谓词函数」，旧版/分支里有传 id 或 (id, False) 的写法；
+    依次尝试，任何一个成功即返回 True。
+    """
+    attempts = (
+        (lambda a, pid=prompt_id: isinstance(a, (list, tuple)) and len(a) > 1 and a[1] == pid,),
+        (prompt_id,),
+        (prompt_id, False),
+    )
+    for args in attempts:
+        try:
+            prompt_queue.delete_queue_item(*args)
+            return True
+        except TypeError:
+            continue
+        except Exception:
+            return False
+    return False
+
+
 def cancel_batch(prompt_queue, batch_id, action="remaining", node=None):
     """按 extra_data.0daye_batch.id 精确取消，绝不 wipe_queue。
 
@@ -1961,20 +1983,10 @@ def cancel_batch(prompt_queue, batch_id, action="remaining", node=None):
             if node is not None and str(info.get("node")) != str(node):
                 continue
             try:
-                item_id = item[0]
+                item_id = item[1]
             except Exception:
                 continue
-            ok = False
-            for args in ((item_id,), (item_id, False)):
-                try:
-                    prompt_queue.delete_queue_item(*args)
-                    ok = True
-                    break
-                except TypeError:
-                    continue
-                except Exception:
-                    break
-            if ok:
+            if _delete_pending_item(prompt_queue, item_id):
                 removed += 1
 
     if action in ("current", "both"):
@@ -1984,11 +1996,21 @@ def cancel_batch(prompt_queue, batch_id, action="remaining", node=None):
                 continue
             if node is not None and str(info.get("node")) != str(node):
                 continue
-            try:
-                prompt_queue.interrupt_if_running()
-                interrupted = True
-            except Exception:
-                pass
+            pid = item[1] if isinstance(item, (list, tuple)) and len(item) > 1 else None
+            for fn_name, args in (("interrupt_if_running", (pid,)),
+                                  ("interrupt_prompt", (pid,)),
+                                  ("interrupt_if_running", ())):
+                fn = getattr(prompt_queue, fn_name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    fn(*args)
+                    interrupted = True
+                    break
+                except TypeError:
+                    continue
+                except Exception:
+                    break
             break
 
     return {"removed": removed, "interrupted": interrupted}
@@ -2017,25 +2039,19 @@ def list_same_node_pending(prompt_queue, node):
             if str(node) not in {str(k) for k in (prompt_obj or {})}:
                 continue
         out.append({
-            "id": item[0] if isinstance(item, (list, tuple)) else 0,
+            "id": item[1] if isinstance(item, (list, tuple)) and len(item) > 1 else "",
+            "number": item[0] if isinstance(item, (list, tuple)) else 0,
             "prompt_id": item[1] if isinstance(item, (list, tuple)) and len(item) > 1 else "",
         })
     return out
 
 
 def delete_queue_items(prompt_queue, item_ids):
-    """显式 id 删除（前端二次确认后调用）。"""
+    """显式 id 删除（前端二次确认后调用）；item_ids 是 prompt_id。"""
     removed = 0
     for iid in item_ids or []:
-        for args in ((iid,), (iid, False)):
-            try:
-                prompt_queue.delete_queue_item(*args)
-                removed += 1
-                break
-            except TypeError:
-                continue
-            except Exception:
-                break
+        if iid and _delete_pending_item(prompt_queue, iid):
+            removed += 1
     return removed
 
 
@@ -2052,6 +2068,299 @@ def delete_queue_items_checked(prompt_queue, node, item_ids):
     ignored = len(ids) - len(keep)
     removed = delete_queue_items(prompt_queue, keep)
     return {"removed": removed, "ignored": ignored + (len(keep) - removed)}
+
+
+# ---------------------------------------------------------------- 批次暂停 / 继续（快照）
+# ComfyUI 内核没有「暂停队列」：中断当前后 pending 会立刻接着跑。所以只能
+# 「把本批剩余项撤出队列 → 存快照 → 之后原样放回」。快照保留原始 6 元组
+# (number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive)，
+# 放回时 prompt_id / dispatch_index / dispatch_cursor / 每条 seed 全部不变，
+# 批内顺序不错位，已完成项也不会重跑。
+_BATCH_SNAP_FILE = os.path.join(USER_DATA_DIR, "wildcard_batches.json")
+BATCH_SNAP_MAX = 2              # 最多保留几批暂停快照（LRU）
+BATCH_SNAP_TTL = 7 * 24 * 3600  # 快照保留 7 天
+
+
+def _load_batch_snaps():
+    """读快照；文件坏了就备份成 .corrupt-<时间戳> 后重建，不让它阻塞使用。"""
+    try:
+        with open(_BATCH_SNAP_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        try:
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            os.replace(_BATCH_SNAP_FILE, _BATCH_SNAP_FILE + ".corrupt-" + ts)
+        except Exception:
+            pass
+        return {}
+
+
+def _save_batch_snaps(data):
+    """原子写 + LRU 保留 BATCH_SNAP_MAX 批 + 过期清理。"""
+    os.makedirs(os.path.dirname(_BATCH_SNAP_FILE) or ".", exist_ok=True)
+    now = time.time()
+    rows = sorted(((data or {}).items()),
+                  key=lambda kv: float((kv[1] or {}).get("pausedAt") or 0), reverse=True)
+    keep = {}
+    for k, v in rows:
+        if not isinstance(v, dict):
+            continue
+        if now - float(v.get("pausedAt") or 0) > BATCH_SNAP_TTL:
+            continue
+        if len(keep) >= BATCH_SNAP_MAX:
+            break
+        keep[k] = v
+    tmp = _BATCH_SNAP_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(keep, f, ensure_ascii=False)
+    os.replace(tmp, _BATCH_SNAP_FILE)
+    return keep
+
+
+def _item_payload(item):
+    """队列元组 → 可 JSON 化的快照项（保留 sensitive，放回时原样使用）。"""
+    def _jsonable(v, dflt):
+        try:
+            json.dumps(v)
+            return v
+        except Exception:
+            return dflt
+
+    def _at(i, dflt):
+        try:
+            return item[i]
+        except Exception:
+            return dflt
+
+    return {
+        "number": float(_at(0, 0) or 0),
+        "prompt_id": _at(1, ""),
+        "prompt": _jsonable(_at(2, {}), {}),
+        "extra_data": _jsonable(_at(3, {}), {}),
+        "outputs_to_execute": list(_at(4, []) or []),
+        "sensitive": _jsonable(_at(5, {}), {}),
+    }
+
+
+def collect_batch_items(prompt_queue, batch_id, node=None, include_running=False):
+    """只按 extra_data.0daye_batch.id（可选再加 node）精确匹配本批的 pending / running。"""
+    out = {"pending": [], "running": [], "pending_ids": [], "running_ids": []}
+    if prompt_queue is None or not batch_id:
+        return out
+
+    def _match(it):
+        info = _batch_info(_item_extra(it))
+        if info.get("id") != batch_id:
+            return False
+        if node is not None and str(node) != "" and str(info.get("node")) != str(node):
+            return False
+        return True
+
+    for it in iter_pending(prompt_queue):
+        if _match(it):
+            out["pending"].append(it)
+            try:
+                out["pending_ids"].append(it[1])
+            except Exception:
+                pass
+    if include_running:
+        for it in iter_running(prompt_queue):
+            if _match(it):
+                out["running"].append(it)
+                try:
+                    out["running_ids"].append(it[1])
+                except Exception:
+                    pass
+    else:
+        for it in iter_running(prompt_queue):
+            if _match(it):
+                try:
+                    out["running_ids"].append(it[1])
+                except Exception:
+                    pass
+    return out
+
+
+def pause_batch(prompt_queue, batch_id, node=None, done=None, fingerprint="", total=None,
+                start_cursor=None, include_running=False):
+    """暂停本批：撤出 pending（可选连正在跑的那条一起撤）并存快照。绝不 wipe_queue。
+
+    返回 {"paused": n, "deleted": n, "running": [id...], "done": [...], "ok": bool}
+    """
+    res = {"ok": True, "paused": 0, "deleted": 0, "running": [], "done": list(done or [])}
+    if prompt_queue is None or not batch_id:
+        return {"ok": False, "error": "缺少 batch_id 或队列不可用", "paused": 0,
+                "deleted": 0, "running": [], "done": list(done or [])}
+    got = collect_batch_items(prompt_queue, batch_id, node, include_running)
+    res["running"] = list(got["running_ids"])
+    items = list(got["pending"])
+    if include_running:
+        items += list(got["running"])
+    payloads = [_item_payload(it) for it in items]
+    snaps = _load_batch_snaps()
+    prev = snaps.get(batch_id) or {}
+    # 合并上一次快照里还没跑完的项（重复暂停 / “立即暂停”只多抓到 running 时都要保留）
+    by_id = {}
+    for it in list(prev.get("items") or []):
+        pid = (it or {}).get("prompt_id")
+        if pid:
+            by_id[pid] = it
+    for it in payloads:
+        pid = (it or {}).get("prompt_id")
+        if pid:
+            by_id[pid] = it
+    payloads = list(by_id.values())
+    done_all = list(dict.fromkeys(list(prev.get("done") or []) + list(res["done"])))
+    res["done"] = done_all
+    snaps[batch_id] = {
+        "batchId": batch_id,
+        "node": node,
+        "total": int(total or prev.get("total") or 0),
+        "startCursor": start_cursor if start_cursor is not None else prev.get("startCursor"),
+        "createdAt": prev.get("createdAt") or time.time(),
+        "pausedAt": time.time(),
+        "done": done_all,
+        "fingerprint": fingerprint or prev.get("fingerprint") or "",
+        "items": payloads,
+    }
+    _save_batch_snaps(snaps)   # 先落盘再删队列：宁可重复也不要丢
+    for it in got["pending"]:
+        pid = it[1] if isinstance(it, (list, tuple)) and len(it) > 1 else None
+        if pid and _delete_pending_item(prompt_queue, pid):
+            res["deleted"] += 1
+    if include_running:
+        for it in got["running"]:
+            pid = it[1] if isinstance(it, (list, tuple)) and len(it) > 1 else None
+            for fn_name, args in (("interrupt_if_running", (pid,)),
+                                  ("interrupt_prompt", (pid,)),):
+                fn = getattr(prompt_queue, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn(*args)
+                        break
+                    except TypeError:
+                        continue
+                    except Exception:
+                        break
+    res["paused"] = len(payloads)
+    return res
+
+
+def _next_queue_number(prompt_queue):
+    """排到当前队列末尾用的起始 number（批内 +i，保证相对顺序不变）。"""
+    mx = 0.0
+    for it in list(iter_pending(prompt_queue)) + list(iter_running(prompt_queue)):
+        try:
+            mx = max(mx, float(it[0]))
+        except Exception:
+            continue
+    return mx + 1
+
+
+def resume_batch(prompt_queue, batch_id, node=None):
+    """继续本批：把快照里的原始项原样放回队列（prompt_id / 序号 / 种子都不变）。
+
+    幂等：已经在队列里的 prompt_id 会跳过，不会重复注入。
+    """
+    snaps = _load_batch_snaps()
+    rec = snaps.get(batch_id)
+    if not rec:
+        return {"ok": False, "error": "没有找到该批次的暂停快照（可能已被放弃或过期）"}
+    if prompt_queue is None:
+        return {"ok": False, "error": "队列不可用"}
+    have = set()
+    for it in iter_pending(prompt_queue):
+        try:
+            have.add(it[1])
+        except Exception:
+            pass
+    for it in iter_running(prompt_queue):
+        try:
+            have.add(it[1])
+        except Exception:
+            pass
+    base = _next_queue_number(prompt_queue)
+    resumed, skipped = 0, 0
+    for i, item in enumerate(rec.get("items") or []):
+        pid = (item or {}).get("prompt_id")
+        if not pid:
+            continue
+        if pid in have:
+            skipped += 1
+            continue
+        payload = (
+            base + i,
+            pid,
+            item.get("prompt") or {},
+            item.get("extra_data") or {},
+            list(item.get("outputs_to_execute") or []),
+            item.get("sensitive") or {},
+        )
+        try:
+            prompt_queue.put(payload)
+        except Exception as e:
+            rec["resumedAt"] = time.time()
+            snaps[batch_id] = rec
+            _save_batch_snaps(snaps)
+            return {"ok": False, "error": f"放回队列失败：{e}", "resumed": resumed, "skipped": skipped}
+        have.add(pid)
+        resumed += 1
+    rec["resumedAt"] = time.time()
+    rec["items"] = []          # 已放回，快照只留进度账，避免重复继续
+    snaps[batch_id] = rec
+    _save_batch_snaps(snaps)
+    return {"ok": True, "resumed": resumed, "skipped": skipped,
+            "total": int(rec.get("total") or 0), "done": list(rec.get("done") or [])}
+
+
+def abandon_batch(batch_id):
+    """放弃本批：删掉暂停快照（已完成的不受影响）。"""
+    snaps = _load_batch_snaps()
+    had = snaps.pop(batch_id, None)
+    if had is not None or snaps:
+        _save_batch_snaps(snaps)
+    return {"ok": True, "removed": 1 if had is not None else 0}
+
+
+def batch_progress(prompt_queue, batch_id, sent=None, node=None):
+    """进度账：done = 快照里记的 done ∪ 当前 history 里出现过的本批 id。
+
+    ComfyUI 的 history 只在内存里，重启后为空 —— 所以 done 必须同时抄进快照。
+    """
+    rec = _load_batch_snaps().get(batch_id) or {}
+    sent_ids = [str(x) for x in (sent or []) if x]
+    if not sent_ids:
+        sent_ids = [str((x or {}).get("prompt_id")) for x in (rec.get("items") or [])
+                    if (x or {}).get("prompt_id")]
+    hist = {}
+    if prompt_queue is not None:
+        hist = getattr(prompt_queue, "history", None) or {}
+    done_set = set(rec.get("done") or [])
+    for pid in sent_ids:
+        if pid in hist:
+            done_set.add(pid)
+    got = collect_batch_items(prompt_queue, batch_id, node, True)
+    pending_ids = list(got.get("pending_ids") or [])
+    running_ids = list(got.get("running_ids") or [])
+    snap_items = list(rec.get("items") or [])
+    return {
+        "ok": True,
+        "batch_id": batch_id,
+        "total": int(rec.get("total") or len(sent_ids) or 0),
+        "done": sorted(done_set),
+        "doneCount": len(done_set),
+        # 待跑 = 队列里还在的 + 快照里暂停保存的
+        "pendingCount": len(pending_ids) + len(snap_items),
+        "pending": pending_ids,
+        "running": running_ids,
+        "runningCount": len(running_ids),
+        "paused": bool(snap_items),
+        "pausedAt": float(rec.get("pausedAt") or 0),
+        "fingerprint": rec.get("fingerprint") or "",
+    }
 
 
 # ---------------------------------------------------------------- 节点主流程

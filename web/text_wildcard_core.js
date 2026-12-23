@@ -34,6 +34,7 @@ export function buildStatusLines(f = {}) {
   const lm = f.loraMode || "不使用";
   lines.push(`${cursor} ｜ LoRA ${lm === "不使用" ? "关" : (f.loraText || lm)}`);
   if (f.last) lines.push(`最近：${f.last}`);
+  if (f.batchProgress) lines.push(f.batchProgress);
   const warns = [];
   for (const w of [f.warn, f.notice, f.decWarn, f.oneBatch, f.keyConflict, f.missingRoots, f.batchMeta]) {
     if (w) warns.push(String(w));
@@ -74,6 +75,64 @@ export function guardText({ current, expected, where, extra } = {}) {
   if (where) s += `——请${where}`;
   if (extra) s += `（${extra}）`;
   return s;
+}
+
+// 批次暂停相关：进度文案 / 按钮可用矩阵 / 三处确认文案（纯逻辑，Node 可直接测）
+export function fmtClock(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const d = new Date(n * 1000);      // 后端 time.time() 是秒
+  const p = (x) => String(x).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export function batchProgressText({ total, done, pending, running, paused, pausedAt } = {}) {
+  const t = Number(total) || 0;
+  const d = Array.isArray(done) ? done.length : (Number(done) || 0);
+  const p = Number(pending) || 0;
+  const r = Number(running) || 0;
+  if (!t && !d && !p) return "";
+  if (paused) return `本批 ${t}：完成 ${d} / 待跑 ${p} / 暂停中（${fmtClock(pausedAt) || "已暂停"}）`;
+  return `本批 ${t}：完成 ${d} / 待跑 ${p}${r > 0 ? ` / 运行 ${r}` : ""}`;
+}
+
+export function batchButtonState({ hasBatch, paused, pending, running, busy } = {}) {
+  const p = Number(pending) || 0;
+  const isPaused = !!paused;
+  const blocked = !!busy;
+  return {
+    pause: !!hasBatch && !isPaused && p > 0 && !blocked,
+    resume: isPaused && !blocked,
+    abandon: isPaused && !blocked,
+    // 暂停期间：排队 / 停止 / 清理一律置灰（避免误动别的批次）
+    queue: !isPaused && !blocked,
+    stop: !isPaused && !blocked,
+    waitInterrupt: !!hasBatch && !isPaused && p > 0 && !blocked,
+  };
+}
+
+export function pauseConfirmText({ total, done, running, pending } = {}) {
+  const t = Number(total) || 0;
+  const d = Number(done) || 0;
+  const r = Number(running) || 0;
+  const p = Number(pending) || 0;
+  const runningText = r > 0 ? `正在生成第 ${d + 1} 条` : "当前没有在跑的";
+  return `本批共 ${t} 条：已完成 ${d} 条（不会重跑），${runningText}。`
+    + `暂停会等这一条跑完，再把剩余 ${p} 条移出队列并保存快照。之后点「继续本批」接着跑。确定？`;
+}
+
+export function resumeConfirmText({ total, done, pending } = {}) {
+  const t = Number(total) || 0;
+  const d = Number(done) || 0;
+  const p = Number(pending) || 0;
+  return `将从第 ${d + 1} 条继续，共 ${p} 条待跑（原批 ${t} 条）。`
+    + "按暂停时的内容原样重放，与你当时看到的提示词一致。确定？";
+}
+
+export function abandonConfirmText({ done, pending } = {}) {
+  const d = Number(done) || 0;
+  const p = Number(pending) || 0;
+  return `将删除剩余 ${p} 条快照，已完成 ${d} 条不受影响。确定？`;
 }
 
 // 批量派发时给每条 prompt 分配种子：

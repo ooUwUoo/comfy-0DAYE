@@ -955,6 +955,83 @@ async def _wc_queue_delete_route(request):
     return web.json_response(res)
 
 
+# 批次暂停 / 继续 / 放弃 / 进度：只按 extra_data.0daye_batch.id 精确匹配，绝不 wipe_queue。
+# 暂停 = 把本批剩余项撤出队列并落快照；继续 = 把快照里的原始项原样放回（prompt_id 不变）。
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/batch/pause")
+async def _wc_batch_pause_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    try:
+        res = _wc.pause_batch(
+            queue,
+            str(data.get("batch_id") or ""),
+            data.get("node", None),
+            done=data.get("done") or [],
+            fingerprint=str(data.get("fingerprint") or ""),
+            total=data.get("total", None),
+            start_cursor=data.get("start_cursor", None),
+            include_running=bool(data.get("include_running")),
+        )
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response(res, status=200 if res.get("ok") else 400)
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/batch/resume")
+async def _wc_batch_resume_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    try:
+        res = _wc.resume_batch(queue, str(data.get("batch_id") or ""), data.get("node", None))
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response(res, status=200 if res.get("ok") else 400)
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/batch/abandon")
+async def _wc_batch_abandon_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        res = _wc.abandon_batch(str(data.get("batch_id") or ""))
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response(res)
+
+
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/batch/progress")
+async def _wc_batch_progress_route(request):
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    batch_id = str(request.query.get("batch_id", "") or "")
+    sent_raw = str(request.query.get("sent", "") or "")
+    sent = [x for x in sent_raw.split(",") if x][:400] if sent_raw else []
+    try:
+        res = _wc.batch_progress(queue, batch_id, sent, request.query.get("node", None))
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response(res)
+
+
 # Fallback: old-style node registration for backward compatibility
 NODE_CLASS_MAPPINGS = {
     "SplitInpaint": SplitInpaint,

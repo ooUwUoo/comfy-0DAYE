@@ -23,15 +23,17 @@ import {
   planSeeds, batchOneText, autoTemplateRef, CTRL_WIDGET,
   PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
   mergeOptions, PICK_MODES, normalizeComboValue, guardText,
+  batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
-const PANEL_H = 156; // 默认面板高度（px）
-const PANEL_MIN = 96; // 面板最小高度
+const PANEL_H = 188; // 默认面板高度（px）：两行按钮（8 + 3）
+const PANEL_MIN = 132; // 面板最小高度（状态区可压扁，底部两行按钮 + 标签栏不被裁）
 const PANEL_MAX = 600; // 面板最大高度
 const COUNT_DEBOUNCE = 500; // 统计请求去抖（ms）
 const COUNT_TIMEOUT = 600; // 统计请求超时（ms）→ 按 >1e6 下限显示
-const BATCH_PROP = "odWcBatch"; // node.properties 里记录本批 {id,total,sent,ts}
+const BATCH_PROP = "odWcBatch"; // node.properties 里记录本批 {id,total,sent,ts,paused}
+const PAUSE_POLL_MS = 1500; // 暂停等待当前任务时的轮询间隔
 
 const STYLE_ID = "0daye-wcpanel-style";
 
@@ -50,6 +52,8 @@ div.dom-widget:has(> .od-wc){grid-column:1 / -1;min-width:0;}
       word-break:break-word;color:#c8ccd4;}
     .od-wc-line-warn{color:#d8a657;}
     .od-wc-btns{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:4px;}
+    /* 第二行（暂停 / 继续 / 放弃）：3 等分，与上面一行视觉上留一点间距 */
+    .od-wc-btns2{grid-template-columns:repeat(3,1fr);margin-top:3px;}
     .od-wc-btn{flex:none;border:1px solid #4a4a55;background:#26262d;color:#cfcfd6;
       border-radius:3px;padding:2px 4px;font-size:11px;cursor:pointer;white-space:nowrap;
       overflow:hidden;text-overflow:ellipsis;}
@@ -217,6 +221,13 @@ function renderStatus(node) {
     missingRoots: missingRootsText(st.missingRoots),
     batchMeta: batchMetaText(pickModeOf(node),
                              !!wv(node, "dispatch_mode", false), s.batch),
+    batchProgress: batchStateOf(node).paused
+      ? batchProgressText({
+          total: batchStateOf(node).total, done: batchStateOf(node).done,
+          pending: batchStateOf(node).pendingCount, paused: true,
+          pausedAt: batchStateOf(node).pausedAt,
+        })
+      : "",
   });
   st.statusEl.textContent = lines.join("\n");
   st.statusEl.className = "od-wc-status" + (warn ? " od-wc-line-warn" : "");
@@ -413,8 +424,8 @@ function flash(btn, text) {
 function setBusy(node, on) {
   const st = node._odWc;
   if (!st) return;
-  st.busy = !!on;
-  for (const b of Array.from(st.btns?.children || [])) {
+  s.busy = !!on;
+  for (const b of [...Array.from(st.btns?.children || []), ...Array.from(st.btns2?.children || [])]) {
     if (on) {
       if (!b.dataset.odWcLabel) b.dataset.odWcLabel = b.textContent;
       b.disabled = true;
@@ -423,6 +434,7 @@ function setBusy(node, on) {
       if (b.dataset.odWcLabel) b.textContent = b.dataset.odWcLabel;
     }
   }
+  try { updateBatchUi(node); } catch (_) {}
 }
 
 // —— 批量排队：逐条 POST /prompt（派发模式），支持中途精确清理 ——
@@ -439,6 +451,15 @@ async function queueBatch(node, btn) {
     notify(node, guardText({
       current: "正在排队中", expected: "上一批排队结束",
       where: "等上一批排完再点「批量排队」；若长时间无进展，点「停止本批」",
+    }));
+    return;
+  }
+  if (batchStateOf(node).paused) {
+    const ps = batchStateOf(node);
+    notify(node, guardText({
+      current: `有暂停中的批次（剩余 ${ps.pendingCount} 条）`,
+      expected: "没有暂停中的批次",
+      where: "先点「继续本批」把剩余跑完，或点「放弃本批」删掉快照，再排新的",
     }));
     return;
   }
@@ -547,10 +568,12 @@ async function queueBatch(node, btn) {
   node.properties = node.properties || {};
   node.properties[BATCH_PROP] = {
     id: batchId, total, sent, ts: Date.now(), startCursor: pinCursor,
+    fingerprint: batchFingerprint(node), paused: null,
   };
   st.batch = node.properties[BATCH_PROP];
   st.last = failed ? `队列出错：${st.err || "未知"}` : `已排队 ${sent.length}/${total} 条（批次 ${batchId.slice(0, 8)}，起 ${pinCursor}）`;
   renderStatus(node);
+  try { updateBatchUi(node); } catch (_) {}
   flash(btn, failed ? "部分失败" : `已排队 ${sent.length}`);
 }
 
@@ -1018,6 +1041,264 @@ function installTabSizeHooks(node) {
   };
 }
 
+// ---------------------------------------------------------------- 批次暂停 / 继续 / 放弃
+// ComfyUI 没有「暂停队列」：中断当前后 pending 会立刻接着跑。所以暂停 = 把本批剩余项
+// 撤出队列 + 落快照（后端 wildcard_batches.json），继续 = 原样放回（prompt_id / 序号 / 种子都不变）。
+function batchStateOf(node) {
+  const b = node?.properties?.[BATCH_PROP] || null;
+  const paused = b?.paused || null;
+  return {
+    batchId: b?.id || "",
+    total: Number(b?.total) || 0,
+    startCursor: Number(b?.startCursor) || 0,
+    sent: Array.isArray(b?.sent) ? b.sent : [],
+    paused: !!paused,
+    pausedAt: Number(paused?.at) || 0,
+    done: Array.isArray(paused?.done) ? paused.done : [],
+    pendingCount: Number(paused?.pendingCount) || 0,
+  };
+}
+
+// 指纹：模板 + 词库选择 + 种子 + 取值方式（暂停后改过就知道对不上）
+function batchFingerprint(node) {
+  const s = [wv(node, "template", ""), wv(node, "wildcard_dir", ""),
+             wv(node, "wildcard_file", ""), String(wv(node, "seed", "")),
+             pickModeOf(node)].join("\u0001");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h * 0x01000193) >>> 0;
+  }
+  return h.toString(16);
+}
+
+function updateBatchUi(node) {
+  const st = node?._odWc;
+  if (!st || !st.b) return null;
+  const s = batchStateOf(node);
+  const waiting = !!st.pause?.waiting;
+  const paused = !waiting && s.paused;
+  const info = st.pause?.info || null;
+  const pending = paused ? s.pendingCount : (Number(info?.pending) || 0);
+  const btns = batchButtonState({
+    hasBatch: !!s.batchId, paused, pending,
+    running: waiting ? (Number(info?.running) || 0) : 0,
+    busy: !!st.busy,
+  });
+  st.b.pause.disabled = !(btns.pause || waiting);
+  st.b.pause.textContent = waiting ? "等待当前完成…（点此立即中断）" : "暂停本批";
+  st.b.resume.disabled = !btns.resume;
+  st.b.abandon.disabled = !btns.abandon;
+  const lock = paused || waiting || !!st.busy;
+  for (const k of ["queue", "stopAll", "stopCur", "clean"]) {
+    if (st.b[k]) st.b[k].disabled = lock;
+  }
+  return s;
+}
+
+async function fetchBatchProgress(node, batchId, sent) {
+  const ids = (sent || []).slice(0, 400).join(",");
+  const q = `batch_id=${encodeURIComponent(batchId)}&node=${encodeURIComponent(node.id)}`
+    + (ids ? `&sent=${encodeURIComponent(ids)}` : "");
+  const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/batch/progress?${q}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return await r.json();
+}
+
+async function pauseBatch(node, btn) {
+  const st = node._odWc;
+  const s = batchStateOf(node);
+  if (!s.batchId) {
+    notify(node, guardText({
+      current: "还没有排过队", expected: "本节点存在一个已排队的批次",
+      where: "先点「批量排队」排一次，再点「暂停本批」",
+    }));
+    return;
+  }
+  if (st.pause?.waiting) {           // 等待中再点一次 = 立即中断当前那条后暂停
+    await doPause(node, true);
+    return;
+  }
+  if (s.paused) {
+    notify(node, "本批已暂停：点「继续本批」接着跑，或点「放弃本批」删掉剩余快照");
+    return;
+  }
+  let prog = null;
+  try {
+    prog = await fetchBatchProgress(node, s.batchId, s.sent);
+  } catch (e) {
+    notify(node, `取本批进度失败：${e?.message || e}（将按界面上的估算暂停）`);
+  }
+  const info = {
+    batchId: s.batchId,
+    total: Number(prog?.total) || s.total,
+    done: Number(prog?.doneCount) || 0,
+    doneList: Array.isArray(prog?.done) ? prog.done : [],
+    running: Number(prog?.runningCount) || 0,
+    pending: Number(prog?.pendingCount) || 0,
+  };
+  const ok = window.confirm(pauseConfirmText({
+    total: info.total, done: info.done, running: info.running || 1, pending: info.pending,
+  }));
+  if (!ok) return;
+  st.pause = { waiting: true, timer: 0, info, ticks: 0 };
+  notify(node, `正在等待当前任务完成…（本批剩余 ${info.pending} 条，完成后自动暂停）`);
+  updateBatchUi(node);
+  pollPause(node);
+}
+
+function pollPause(node) {
+  const st = node._odWc;
+  if (!st?.pause?.waiting) return;
+  st.pause.timer = setTimeout(async () => {
+    const s = batchStateOf(node);
+    try {
+      const prog = await fetchBatchProgress(node, st.pause.info?.batchId || s.batchId, s.sent);
+      st.pause.info = {
+        batchId: s.batchId,
+        total: Number(prog.total) || s.total,
+        done: Number(prog.doneCount) || 0,
+        doneList: Array.isArray(prog.done) ? prog.done : [],
+        running: Number(prog.runningCount) || 0,
+        pending: Number(prog.pendingCount) || 0,
+      };
+      st.pause.ticks = (st.pause.ticks || 0) + 1;
+      updateBatchUi(node);
+      renderStatus(node);
+      if (!st.pause.info.running) {
+        await doPause(node, false);
+        return;
+      }
+      if (st.pause.ticks > 400) {     // ≈10 分钟
+        st.pause.waiting = false;
+        updateBatchUi(node);
+        notify(node, "等待当前任务已超过 10 分钟：可再点「暂停本批」立即中断当前任务后暂停");
+        return;
+      }
+    } catch (e) {
+      st.pause.waiting = false;
+      updateBatchUi(node);
+      notify(node, `暂停轮询失败：${e?.message || e}（队列未改动，可重试）`);
+      return;
+    }
+    pollPause(node);
+  }, PAUSE_POLL_MS);
+}
+
+async function doPause(node, interrupt) {
+  const st = node._odWc;
+  const s = batchStateOf(node);
+  const info = st.pause?.info || {};
+  if (st.pause?.timer) { clearTimeout(st.pause.timer); st.pause.timer = 0; }
+  if (st.pause) st.pause.waiting = false;
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        batch_id: s.batchId,
+        node: node.id,
+        done: info.doneList || [],
+        fingerprint: batchFingerprint(node),
+        total: info.total || s.total,
+        start_cursor: s.startCursor,
+        include_running: !!interrupt,
+      }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d?.ok === false) throw new Error(d?.error || `HTTP ${r.status}`);
+    node.properties = node.properties || {};
+    const b = node.properties[BATCH_PROP] || {};
+    b.paused = {
+      at: Date.now() / 1000,
+      done: Array.isArray(info.doneList) ? info.doneList : [],
+      pendingCount: Number(d.paused) || 0,
+    };
+    b.fingerprint = batchFingerprint(node);
+    node.properties[BATCH_PROP] = b;
+    st.batch = b;
+    st.pause = { waiting: false, timer: 0, info: null, ticks: 0 };
+    notify(node, `已暂停：剩余 ${Number(d.paused) || 0} 条已移出队列并保存快照（已完成 ${b.paused.done.length} 条不会重跑）；点「继续本批」接着跑`);
+    renderStatus(node);
+    updateBatchUi(node);
+  } catch (e) {
+    notify(node, `暂停失败：${e?.message || e}（队列未被改动，可重试）`);
+    updateBatchUi(node);
+  }
+}
+
+async function resumeBatchFn(node, btn) {
+  const st = node._odWc;
+  const s = batchStateOf(node);
+  if (!s.paused) {
+    notify(node, guardText({
+      current: "本批没有暂停快照", expected: "先暂停本批",
+      where: "点「暂停本批」把剩余项保存后，再来「继续本批」",
+    }));
+    return;
+  }
+  const b = node.properties?.[BATCH_PROP] || {};
+  const fpNow = batchFingerprint(node);
+  const fpOld = b.fingerprint || "";
+  const mismatch = !!fpOld && fpOld !== fpNow;
+  let text = resumeConfirmText({ total: s.total, done: s.done.length, pending: s.pendingCount });
+  if (mismatch) {
+    text += "\n\n注意：模板/词库/种子已改动；继续仍按暂停时的内容原样重放。想用新设置请先「放弃本批」。";
+  }
+  if (!window.confirm(text)) return;
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ batch_id: s.batchId, node: node.id }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d?.ok === false) throw new Error(d?.error || `HTTP ${r.status}`);
+    b.paused = null;
+    node.properties[BATCH_PROP] = b;
+    st.batch = b;
+    notify(node, `已恢复 ${Number(d.resumed) || 0} 条排队（跳过 ${Number(d.skipped) || 0} 条已在队列），批内顺序与序号保持不变`);
+    renderStatus(node);
+    updateBatchUi(node);
+    if (mismatch) notify(node, "提示：本次按暂停时的旧内容重放；想用新设置请先「放弃本批」再重新排队");
+  } catch (e) {
+    notify(node, `继续失败：${e?.message || e}（快照仍在，可重试）`);
+    updateBatchUi(node);
+  }
+}
+
+async function abandonBatchFn(node, btn) {
+  const st = node._odWc;
+  const s = batchStateOf(node);
+  if (!s.paused) {
+    notify(node, guardText({
+      current: "本批没有暂停快照", expected: "先暂停本批",
+      where: "只有暂停中的批次才需要放弃",
+    }));
+    return;
+  }
+  if (!window.confirm(abandonConfirmText({ done: s.done.length, pending: s.pendingCount }))) return;
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/abandon", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ batch_id: s.batchId, node: node.id }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d?.ok === false) throw new Error(d?.error || `HTTP ${r.status}`);
+    const b = node.properties?.[BATCH_PROP] || {};
+    b.paused = null;
+    node.properties[BATCH_PROP] = b;
+    st.batch = b;
+    notify(node, `已放弃本批：删除剩余 ${s.pendingCount} 条快照（已完成 ${s.done.length} 条保留）`);
+    renderStatus(node);
+    updateBatchUi(node);
+  } catch (e) {
+    notify(node, `放弃失败：${e?.message || e}`);
+    updateBatchUi(node);
+  }
+}
+
 function attachPanel(node) {
   if (node._odWc) {
     lockWidgetWidth(node._odWc.widget);
@@ -1109,6 +1390,22 @@ function attachPanelInner(node) {
     b.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     p.btns.appendChild(b);
   }
+  // 第二行：暂停 / 继续 / 放弃（暂停只把剩余项撤出队列，已完成的不重跑）
+  p.btns2 = document.createElement("div");
+  p.btns2.className = "od-wc-btns od-wc-btns2";
+  const bPause = makeBtn("暂停本批", "把本批剩余项移出队列并保存快照（默认等当前这一条跑完）");
+  const bResume = makeBtn("继续本批", "把暂停时保存的剩余项原样放回队列（序号/种子/内容都不变）");
+  const bAbandon = makeBtn("放弃本批", "删除暂停快照，剩余项不再执行（已完成的不受影响）", true);
+  for (const b of [bPause, bResume, bAbandon]) {
+    b.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    p.btns2.appendChild(b);
+  }
+  p.root.insertBefore(p.btns2, p.grip);
+  p.b = {
+    refresh: bRefresh, count: bCount, reset: bReset, queue: bQueue,
+    stopAll: bStopAll, stopCur: bStopCur, clean: bClean, sib: bSib,
+    pause: bPause, resume: bResume, abandon: bAbandon,
+  };
   bRefresh.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (!p.busy) refreshDirs(node, true, false);
@@ -1145,8 +1442,27 @@ function attachPanelInner(node) {
     ev.stopPropagation();
     cleanSiblings(node, bSib).catch((e) => notify(node, `删同节点项失败：${e?.message || e}`));
   });
+  bPause.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    try {
+      console.debug("[0daye/wc] 点击「暂停本批」", {
+        waiting: !!node._odWc?.pause?.waiting,
+        batch: node.properties?.[BATCH_PROP] || null,
+      });
+    } catch (_) {}
+    pauseBatch(node, bPause).catch((e) => notify(node, `暂停异常：${e?.message || e}`));
+  });
+  bResume.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    resumeBatchFn(node, bResume).catch((e) => notify(node, `继续异常：${e?.message || e}`));
+  });
+  bAbandon.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    abandonBatchFn(node, bAbandon).catch((e) => notify(node, `放弃异常：${e?.message || e}`));
+  });
 
   renderStatus(node);
+  updateBatchUi(node);
 }
 
 // 值变化 → 去抖重新统计（多行文本框没有稳定回调，仍靠按钮兜底）

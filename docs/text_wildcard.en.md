@@ -135,7 +135,20 @@ Tags look like `<lora:anime/a:1.0>`; `lora_list` holds one tag string per task, 
 ## Panel
 
 The in-node panel shows: wildcard dir/file, line count, file count, structural combination count (not deduplicated), batch size, cursor, LoRA mode and the last picked line.
-Buttons: 刷新词库 / 重新统计 / 重置轮转 / 批量排队 / 停止本批 / 仅停当前 / 清理上批 / 删同节点项.
+Buttons: 刷新词库 / 重新统计 / 重置轮转 / 批量排队 / 停止本批 / 仅停当前 / 清理上批 / 删同节点项, plus a second row 暂停本批 / 继续本批 / 放弃本批.
+
+## Pause and resume (finished items are never re-run)
+
+ComfyUI has **no queue pause**: after an interrupt the next pending item starts immediately. This node therefore pauses by "withdraw + snapshot":
+
+- **暂停本批 (pause)**: by default it **waits for the current item to finish** (polls every 1.5 s), then removes the remaining items of this batch from the queue and writes a snapshot to `user/0DAYE/wildcard_batches.json` (atomic write, at most 2 paused batches, 7-day TTL, corrupt file backed up as `.corrupt-<ts>` and rebuilt). While waiting the button becomes "等待当前完成…（点此立即中断）"; clicking again interrupts the running item and counts it as pending.
+- **继续本批 (resume)**: puts the snapshot's original queue entries back **verbatim** (prompt_id, `dispatch_index`, `dispatch_cursor`, per-item seed and sensitive fields), so content matches what you saw when pausing, intra-batch order is kept and finished items are not re-run. Repeat clicks are idempotent (ids already queued are skipped). Resumed items are appended to the end of the queue, never jumping ahead.
+- **放弃本批 (abandon)**: deletes the snapshot; remaining items are not executed (finished ones are unaffected).
+- Matching is strictly by `extra_data.0daye_batch.id`; it **never calls `wipe_queue`** and never touches other workflows or other plugins' jobs.
+- While paused, 批量排队 / 停止本批 / 仅停当前 / 清理上批 are greyed out; clicking 批量排队 then tells you to resume or abandon first.
+- The status line shows `本批 N：完成 X / 待跑 Y / 暂停中（time）`.
+- If you changed template/word list/seed after pausing (fingerprint check), resume still replays the **old** content and tells you to abandon first if you want the new settings.
+- Survives a ComfyUI restart: the queue and history live in memory and are lost, but the snapshot is on disk, so resume continues from the recorded `done` set.
 
 Counting is debounced (500 ms) with a 600 ms timeout: timeouts fall back to `>1e6` with a retry hint. Counts are exact up to 1,000,000, show `>1e6` above that, and report "无法精确统计" when the lists contain reference cycles.
 
