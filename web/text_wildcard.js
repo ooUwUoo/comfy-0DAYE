@@ -22,7 +22,7 @@ import {
   decideStateKey, buildStatusLines, keyConflictText, batchMetaText, missingRootsText,
   planSeeds, batchOneText, autoTemplateRef, CTRL_WIDGET,
   PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
-  mergeOptions,
+  mergeOptions, PICK_MODES, normalizeComboValue, guardText,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
@@ -131,6 +131,21 @@ function wv(node, name, dflt) {
   if (!w || w.value === undefined || w.value === null) return dflt;
   return w.value;
 }
+// 取值方式统一读取：两种引擎、数字下标、全角括号都归一到 PICK_MODES 里的那一项
+function pickModeOf(node) {
+  return normalizeComboValue(wv(node, "pick_mode", PICK_MODES[0]), PICK_MODES, PICK_MODES[0]);
+}
+
+// 统一可见反馈：状态行常驻 + 控制台留痕（按钮 1.2 秒的闪字容易被错过，只作辅助）
+function notify(node, text) {
+  const st = node?._odWc;
+  const msg = String(text || "");
+  try { console.debug(`[0daye/wc] ${msg}`); } catch (_) {}
+  if (!st) return msg;
+  st.last = msg;
+  try { renderStatus(node); } catch (_) {}
+  return msg;
+}
 function setWidgetOptions(node, name, options) {
   const w = widgetOf(node, name);
   if (!w) return;
@@ -195,12 +210,12 @@ function renderStatus(node) {
     warn: s.warn,
     notice: s.notice,
     decWarn: s.decWarn,
-    oneBatch: batchOneText({ pickMode: wv(node, "pick_mode", "随机"),
+    oneBatch: batchOneText({ pickMode: pickModeOf(node),
                             batch: s.batch, lines: s.lines }),
     keyConflict: keyConflictText(app.graph?._nodes || app.graph?.nodes || [], node.id,
                                  wv(node, "state_key", node.id)),
     missingRoots: missingRootsText(st.missingRoots),
-    batchMeta: batchMetaText(wv(node, "pick_mode", "随机"),
+    batchMeta: batchMetaText(pickModeOf(node),
                              !!wv(node, "dispatch_mode", false), s.batch),
   });
   st.statusEl.textContent = lines.join("\n");
@@ -215,7 +230,7 @@ function scheduleCount(node, delay = COUNT_DEBOUNCE) {
   st.countTimer = setTimeout(() => { requestCount(node); }, delay);
 }
 
-async function requestCount(node) {
+async function requestCount(node, timeoutMs = COUNT_TIMEOUT) {
   const st = node._odWc;
   if (!st) return;
   const mySeq = ++st.countSeq;
@@ -224,13 +239,13 @@ async function requestCount(node) {
     wildcard_dir: wv(node, "wildcard_dir", ""),
     wildcard_file: wv(node, "wildcard_file", "（整个目录）"),
     max_depth: wv(node, "max_depth", 64),
-    pick_mode: wv(node, "pick_mode", "随机"),
+    pick_mode: pickModeOf(node),
     batch_source: wv(node, "batch_source", "按行"),
     max_tasks: wv(node, "max_tasks", 100),
     state_key: Number(wv(node, "state_key", node.id)) || 0,
   };
   const ac = typeof AbortController === "function" ? new AbortController() : null;
-  const to = setTimeout(() => { try { ac?.abort(); } catch (_) {} }, COUNT_TIMEOUT);
+  const to = setTimeout(() => { try { ac?.abort(); } catch (_) {} }, Math.max(200, Number(timeoutMs) || COUNT_TIMEOUT));
   try {
     const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/count", {
       method: "POST",
@@ -324,8 +339,11 @@ async function refreshDirs(node, force, silent) {
     await refreshLoraNames(node);
     if (!silent) node._odWc.last = force ? "已刷新词库清单" : "";
     scheduleCount(node, 0);
-  } catch (_) {
-    if (!silent) node._odWc.last = "刷新词库失败（后端路由不可用？）";
+  } catch (e) {
+    if (!silent) {
+      node._odWc.last = `刷新词库失败（${e?.message || e}）：后端路由不可用或请求超时——请确认后端已加载本插件后重试`;
+    }
+    try { console.debug("[0daye/wc] refreshDirs 失败", e); } catch (_) {}
     renderStatus(node);
   }
 }
@@ -410,19 +428,39 @@ function setBusy(node, on) {
 // —— 批量排队：逐条 POST /prompt（派发模式），支持中途精确清理 ——
 async function queueBatch(node, btn) {
   const st = node._odWc;
-  if (st?.busy) return;
-  const pick = wv(node, "pick_mode", "随机");
+  const rawPick = wv(node, "pick_mode", PICK_MODES[0]);
+  const pick = pickModeOf(node);
+  try {
+    console.debug("[0daye/wc] queueBatch 点击", {
+      rawPick, pick, busy: !!st?.busy, batch: st?.stat?.batch,
+    });
+  } catch (_) {}
+  if (st?.busy) {
+    notify(node, guardText({
+      current: "正在排队中", expected: "上一批排队结束",
+      where: "等上一批排完再点「批量排队」；若长时间无进展，点「停止本批」",
+    }));
+    return;
+  }
   if (pick !== "全部(批量)") {
-    flash(btn, "仅批量模式");
+    flash(btn, "先改取值方式");
+    notify(node, guardText({
+      current: pick, expected: "全部(批量)",
+      where: "在第一页「词库与取值」里把「取值方式」改成「全部(批量)」后重试",
+      extra: rawPick !== pick ? `界面读到的原始值：${String(rawPick)}` : "",
+    }));
     return;
   }
   // 条数以「刚统计到的结果」为准：统计失败就不排队，避免静默只排 1 条
-  await requestCount(node);
+  await requestCount(node, 4000);
   const total = Math.max(0, Math.min(1000, Number(st?.stat?.batch) || 0));
   if (!total) {
     flash(btn, "统计失败");
-    st.last = "批量排队已中止：统计未取到本批条数，请点「重新统计」后重试";
-    renderStatus(node);
+    notify(node, guardText({
+      current: "没取到本批条数", expected: "至少 1 条",
+      where: "点「重新统计」；确认模板里写了 __词库名__，或把模板留空让节点直接引用所选词库",
+      extra: "若一直失败，按 F12 看控制台与后端日志",
+    }));
     return;
   }
   if (!window.confirm(`将排队 ${total} 条任务（每条独立执行，可在面板中途停止并清空剩余），继续？`)) return;
@@ -430,13 +468,19 @@ async function queueBatch(node, btn) {
   let wf;
   try {
     wf = await app.graphToPrompt();
-  } catch (_) {
+  } catch (e) {
+    try { console.error("[0daye/wc] graphToPrompt 失败", e); } catch (_) {}
     flash(btn, "取工作流失败");
+    notify(node, `取当前工作流失败（${e?.message || e}），无法排队——请刷新页面后重试；控制台有详细错误`);
     return;
   }
   const srcPrompt = wf?.output;
   if (!srcPrompt || !srcPrompt[String(node.id)]) {
     flash(btn, "节点未在提示词里");
+    notify(node, guardText({
+      current: "本节点不在生成的提示词里", expected: "节点参与执行",
+      where: "检查这个节点是否被静音/旁路（静音节点不会进入提示词），或先点一次「排队」让工作流重新生成",
+    }));
     return;
   }
 
@@ -512,7 +556,13 @@ async function queueBatch(node, btn) {
 
 async function cancelBatch(node, action, btn, which) {
   const st = node._odWc;
-  if (st?.busy) return;
+  if (st?.busy) {
+    notify(node, guardText({
+      current: "正在排队中", expected: "上一批排队结束",
+      where: "等排队结束再操作；若长时间无进展，先点「停止本批」",
+    }));
+    return;
+  }
   const cur = st?.batch;
   const last = node.properties?.[BATCH_PROP];
   let info;
@@ -520,12 +570,18 @@ async function cancelBatch(node, action, btn, which) {
     // 「清理上批」只处理更早的批次：同一批次请用「停止本批」
     if (!last?.id) {
       flash(btn, "无上批记录");
+      notify(node, guardText({
+        current: "还没有任何批次记录", expected: "存在更早的一批",
+        where: "先点「批量排队」排一次；如果刚排过，它属于当前批，请用「停止本批」",
+      }));
       return;
     }
     if (cur?.id === last.id) {
       flash(btn, "即当前批");
-      st.last = "这是当前批次，请用「停止本批」或「仅停当前」";
-      renderStatus(node);
+      notify(node, guardText({
+        current: "上批就是当前批", expected: "更早的一批",
+        where: "改用「停止本批」（清空本批剩余）或「仅停当前」（只中断正在跑的那条）",
+      }));
       return;
     }
     info = last;
@@ -534,6 +590,10 @@ async function cancelBatch(node, action, btn, which) {
   }
   if (!info?.id) {
     flash(btn, "无批次记录");
+    notify(node, guardText({
+      current: "没有可停止的批次", expected: "存在正在进行的一批",
+      where: "先点「批量排队」；如果队列是在别处排的，用「删同节点项」手动清理",
+    }));
     return;
   }
   const label = action === "current" ? "当前任务" : "本批剩余任务";
@@ -557,7 +617,13 @@ async function cancelBatch(node, action, btn, which) {
 // 手动清理「同节点但没有批次标记」的历史排队项（只读列出 → 二次确认 → 显式 id 删除）
 async function cleanSiblings(node, btn) {
   const st = node._odWc;
-  if (st?.busy) return;
+  if (st?.busy) {
+    notify(node, guardText({
+      current: "正在排队中", expected: "上一批排队结束",
+      where: "等排队结束再清理",
+    }));
+    return;
+  }
   try {
     const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/queue/siblings?node=${encodeURIComponent(node.id)}`);
     if (!r.ok) throw new Error(String(r.status));
@@ -565,6 +631,10 @@ async function cleanSiblings(node, btn) {
     const items = Array.isArray(d?.items) ? d.items : [];
     if (!items.length) {
       flash(btn, "无排队项");
+      notify(node, guardText({
+        current: "没有同节点的历史排队项", expected: "存在无批次标记的旧队列项",
+        where: "无需清理；想清本批剩余请用「停止本批」",
+      }));
       return;
     }
     if (!window.confirm(`发现 ${items.length} 条同节点的历史排队项（无批次标记）。确定全部删除吗？`)) return;
@@ -954,6 +1024,21 @@ function attachPanel(node) {
     pinRootW(node, node._odWc);
     return;
   }
+  // 构建期防重入：onNodeCreated / onAdded / configure 可能连着来，
+  // 半途抛错时把 _odWc 清掉，下一次还能重建（否则会留下「有面板没按钮」的死状态）
+  if (node._odWcBuilding) return;
+  node._odWcBuilding = true;
+  try {
+    attachPanelInner(node);
+  } catch (e) {
+    try { node._odWc = null; } catch (_) {}
+    try { console.error("[0daye/wc] 面板构建失败（下次加载工作流会重建）", e); } catch (_) {}
+  } finally {
+    node._odWcBuilding = false;
+  }
+}
+
+function attachPanelInner(node) {
   const p = makePanel();
   p.h = readStoredPanelH(node);
   p.stat = {};
@@ -1024,14 +1109,42 @@ function attachPanel(node) {
     b.addEventListener("pointerdown", (ev) => ev.stopPropagation());
     p.btns.appendChild(b);
   }
-  bRefresh.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) refreshDirs(node, true, false); });
+  bRefresh.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (!p.busy) refreshDirs(node, true, false);
+  });
   bCount.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) scheduleCount(node, 0); });
   bReset.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) resetRotation(node, bReset); });
-  bQueue.addEventListener("click", (ev) => { ev.stopPropagation(); queueBatch(node, bQueue); });
-  bStopAll.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "remaining", bStopAll, "cur"); });
-  bStopCur.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "current", bStopCur, "cur"); });
-  bClean.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "remaining", bClean, "last"); });
-  bSib.addEventListener("click", (ev) => { ev.stopPropagation(); cleanSiblings(node, bSib); });
+  // 点一次就在控制台留一行参数与分支（自证卡在哪一步），异常也不再静默
+  bQueue.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    try {
+      console.debug("[0daye/wc] 点击「批量排队」", {
+        pickRaw: wv(node, "pick_mode", ""), pick: pickModeOf(node),
+        batch: node._odWc?.stat?.batch, busy: !!node._odWc?.busy,
+      });
+    } catch (_) {}
+    queueBatch(node, bQueue).catch((e) => {
+      try { console.error("[0daye/wc] queueBatch 异常", e); } catch (_) {}
+      notify(node, `批量排队出现异常：${e?.message || e}（控制台有堆栈，可直接反馈这行）`);
+    });
+  });
+  bStopAll.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    cancelBatch(node, "remaining", bStopAll, "cur").catch((e) => notify(node, `停止本批失败：${e?.message || e}`));
+  });
+  bStopCur.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    cancelBatch(node, "current", bStopCur, "cur").catch((e) => notify(node, `仅停当前失败：${e?.message || e}`));
+  });
+  bClean.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    cancelBatch(node, "remaining", bClean, "last").catch((e) => notify(node, `清理上批失败：${e?.message || e}`));
+  });
+  bSib.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    cleanSiblings(node, bSib).catch((e) => notify(node, `删同节点项失败：${e?.message || e}`));
+  });
 
   renderStatus(node);
 }

@@ -45,6 +45,37 @@ export function buildStatusLines(f = {}) {
 // 「生成控制」控件名（ComfyUI 前端为带 control_after_generate 的输入自动加的 combo）
 export const CTRL_WIDGET = "control_after_generate";
 
+// 取值方式的全部可选值（顺序与 schema 一致；面板只按这里判定，避免各处硬编码）
+export const PICK_MODES = ["随机", "顺序", "固定", "全部(批量)", "逐行推进"];
+
+// combo 值归一：数字下标（有些前端把 combo 值存成 index）、全角括号、多余空格、
+// 旧工作流里的写法，都统一成 options 里真正的那一项；认不出就回落 fallback。
+export function normalizeComboValue(raw, options, fallback = "") {
+  const opts = Array.isArray(options) ? options.filter((x) => typeof x === "string") : [];
+  const canon = (s) => String(s == null ? "" : s)
+    .replace(/（/g, "(").replace(/）/g, ")")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+  if (typeof raw === "number" && Number.isInteger(raw) && opts[raw] != null) return opts[raw];
+  const str = raw == null ? "" : String(raw);
+  if (opts.includes(str)) return str;
+  const c = canon(str);
+  const hit = opts.find((o) => canon(o) === c);
+  if (hit) return hit;
+  if (/^\d+$/.test(str) && opts[Number(str)] != null) return opts[Number(str)];
+  return fallback || str;
+}
+
+// 守卫提示统一格式：当前是 X、需要 Y、去 Z 改 —— 让用户能照着做，而不是「仅批量模式」这种暗语
+export function guardText({ current, expected, where, extra } = {}) {
+  const cur = current === undefined || current === null || current === "" ? "（未设置）" : String(current);
+  let s = `当前是「${cur}」`;
+  if (expected !== undefined && expected !== null && expected !== "") s += `，需要「${expected}」`;
+  if (where) s += `——请${where}`;
+  if (extra) s += `（${extra}）`;
+  return s;
+}
+
 // 批量派发时给每条 prompt 分配种子：
 //   randomize → 整批用一个随机基准、逐条 +1（保证 60 条各不相同，且可复现）
 //   increment / decrement → 顺延；fixed → 全部相同（用户明确选固定时的预期）
