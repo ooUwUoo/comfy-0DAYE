@@ -1,0 +1,497 @@
+# -*- coding: utf-8 -*-
+"""多功能文本通配符：模板 + 词库 + LoRA + 批量派发。
+
+节点层只做三件事：声明 schema、把参数交给引擎、组装输出。
+全部语法/计数/轮转/LoRA 逻辑在 wildcard_engine.py（纯逻辑，可离线测试）。
+"""
+
+from comfy_api.latest import io
+
+from . import wildcard_engine as engine
+
+LORA_ALL = "（全部）"
+
+
+def _dir_options():
+    try:
+        opts = engine.list_dirs()
+    except Exception:
+        opts = []
+    # 兜底：一个根都没有时用默认词库根的真实文件夹名（空根不参与清单，所以只能这样取）
+    return opts or [engine._default_label(engine._USER_WILDCARD_DIR)]
+
+
+def _file_options():
+    try:
+        dirs = engine.list_dirs()
+        opts = engine.list_files(dirs[0]) if dirs else []
+    except Exception:
+        opts = []
+    return opts or [engine.WHOLE_DIR]
+
+
+def _lora_dir_options():
+    try:
+        opts = engine.lora_dirs()
+    except Exception:
+        opts = []
+    return [LORA_ALL] + opts
+
+
+class TextWildcardProcessor(io.ComfyNode):
+    """多功能文本通配符：通配词语法 + 批量派发 + LoRA 随机/轮转 + 触发词拼接。"""
+
+    @classmethod
+    def define_schema(cls):
+        dirs = _dir_options()
+        files = _file_options()
+        lora_dirs = _lora_dir_options()
+        lora_list = [""] + engine.lora_names_in("")
+        return io.Schema(
+            node_id="TextWildcardProcessor",
+            display_name="Text Wildcard Processor",
+            category="0DAYE",
+            inputs=[
+                io.String.Input(
+                    "template",
+                    multiline=True,
+                    default="",
+                    tooltip=(
+                        "写提示词模板。可用写法：{a|b} 随机分支、{2::a|1::b} 带权重分支、"
+                        "{2$$a|b|c} 抽 2 个、{1-100} 与 {1.0-2.0:0.1} 数值范围、__词库名__ 引用词库、"
+                        "3#__词库名__ 一次抽 3 行、__*/名字__ 与 __*关键*__ 按通配符找词库；"
+                        "转义用 \\{ \\} \\| \\: \\$ \\# \\_ \\\\。\n"
+                        "注意：不支持嵌套花括号（{a|{b|c}} 按纯文本保留）；"
+                        "模板完全留空时，会把下面选的「词库目录 + 词库文件」当成引用（等于自动填 __文件名__），"
+                        "敲了空格就不算空。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "wildcard_dir",
+                    options=dirs,
+                    default=dirs[0],
+                    tooltip=(
+                        "词库的分组（就是词库目录）。可选值来自：默认词库目录 user/0DAYE/wildcards、"
+                        "插件自带的 wildcards、以及 wildcard_roots.txt 里登记的每个路径。\n"
+                        "分组名默认用真实文件夹名，只有你在配置里写了「标签 | 路径」时才用标签；"
+                        "目录里没有任何词库文件（只剩说明/示例）时不会出现在这里。\n"
+                        "注意：有子目录的根显示成「根/（整个目录）」，选它就是整个根；"
+                        "换目录后「词库文件」会刷新，但模板里已经写下的 __旧词库名__ 不会自动跟着改。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "wildcard_file",
+                    options=files,
+                    default=files[0],
+                    tooltip=(
+                        "当前分组下的词库文件。作用有两处：状态行显示行数、"
+                        "「全部(批量) + 按行」时逐行取用的数据源；选「（整个目录）」表示整个目录。\n"
+                        "注意：模板里的 __词库名__ 引用不看这个下拉（只按名字解析）；"
+                        "只有模板完全留空时，这里选的文件才会被当成引用。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "pick_mode",
+                    options=["随机", "顺序", "固定", "全部(批量)", "逐行推进"],
+                    default="随机",
+                    tooltip=(
+                        "取值方式。随机=按种子抽；顺序=每次取下一行并记住位置（重启接着来）；"
+                        "固定=永远取「固定序号」那一行；全部(批量)=一次输出多条（见「批量来源」）；"
+                        "逐行推进=每次只输出 1 条、位置 +1。\n"
+                        "注意：顺序/逐行推进的进度记在「状态键」上（复制节点会换新键）；"
+                        "固定模式不看种子；全部(批量) 会被「最大任务数」截断。"
+                    ),
+                ),
+                io.Int.Input(
+                    "seed",
+                    default=0,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip=(
+                        "种子：随机取值、多选、LoRA 抽取都用它。后面跟着的「生成控制」决定每次执行怎么变："
+                        "randomize 自动换、fixed 固定、increment/decrement 递增递减。\n"
+                        "注意：固定/顺序模式不吃种子；点面板「批量排队」时前端会给每条任务分一个种子"
+                        "（随机基准逐条 +1），所以整批不会重复。"
+                    ),
+                ),
+                io.Int.Input(
+                    "max_tasks",
+                    default=100,
+                    min=1,
+                    max=1000,
+                    tooltip=(
+                        "单次执行最多产出多少条（1~1000）。对「全部(批量)」与面板「批量排队」的条数生效。\n"
+                        "注意：随机 / 顺序 / 固定 / 逐行推进本来就只出 1 条，这个值对它们无效；"
+                        "超出上限的部分会被丢弃并在报告里说明。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "batch_source",
+                    options=["按行", "按组合"],
+                    default="按行",
+                    advanced=True,
+                    tooltip=(
+                        "只有取值方式=全部(批量) 时才生效。按行=主词库每一行出一条；"
+                        "按组合=把模板里的 {a|b}、数值范围、词库行数组合起来逐项枚举。\n"
+                        "注意：按组合的组合数可能极大（仍受「最大任务数」截断）；"
+                        "模板里没有词库引用时，「按行」只会出 1 条。"
+                    ),
+                ),
+                io.Int.Input(
+                    "line_index",
+                    default=1,
+                    min=1,
+                    max=999999,
+                    advanced=True,
+                    tooltip=(
+                        "取值方式=固定 时用：取词库第几行（1 起）。\n"
+                        "注意：超过总行数会按行数循环；其它取值方式下这个值无效。"
+                    ),
+                ),
+                io.Int.Input(
+                    "state_key",
+                    default=-1,
+                    min=-1,
+                    max=999999,
+                    advanced=True,
+                    tooltip=(
+                        "进度（游标）存在哪个键上。-1=自动：节点创建时写入自己的编号，各节点互不干扰；"
+                        "填同一个数字可以让多个节点共享同一份进度。\n"
+                        "注意：复制粘贴节点会自动换新键（否则两个节点抢同一份进度）；"
+                        "改这个值等于把「顺序 / 逐行推进」的进度重置。"
+                    ),
+                ),
+                io.Int.Input(
+                    "max_depth",
+                    default=64,
+                    min=1,
+                    max=256,
+                    advanced=True,
+                    tooltip=(
+                        "词库递归展开的最大层数（1~256），用来防止 A 引用 B、B 又引用 A 的死循环。\n"
+                        "注意：超过层数的地方会保留 __原文__ 并在报告里提示；调太小会让深层嵌套展开不全。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "sequence_scope",
+                    options=["仅词库行", "整句模板"],
+                    default="仅词库行",
+                    advanced=True,
+                    tooltip=(
+                        "「顺序 / 逐行推进」管到哪一层：仅词库行=只有词库行按顺序推进，"
+                        "{a|b} 这类分支仍按种子随机；整句模板=模板里的分支、数值范围也一起按顺序推进。\n"
+                        "注意：只影响顺序类取值方式，随机 / 固定 / 批量都不受影响。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "lora_mode",
+                    options=["不使用", "固定", "目录随机", "目录批量", "目录轮转"],
+                    default="不使用",
+                    tooltip=(
+                        "LoRA 怎么挂。不使用=不挂；固定=只用「LoRA 名称」；"
+                        "目录随机=每条任务从目录里随机抽；目录批量=整批共用同一组；"
+                        "目录轮转=每执行一次换一组（进度持久化，重启接着轮）。\n"
+                        "注意：固定模式下目录与数量都不生效；目录里 LoRA 不够时会按实际数量挂。"
+                    ),
+                ),
+                io.Int.Input(
+                    "lora_count",
+                    default=1,
+                    min=1,
+                    max=10,
+                    tooltip=(
+                        "每条任务挂几个 LoRA（1~10，同一条内不重复）。\n"
+                        "注意：数量模式=范围随机 时这个值被忽略，改用「最少个数 / 最多个数」。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "lora_count_mode",
+                    options=["固定", "范围随机"],
+                    default="固定",
+                    advanced=True,
+                    tooltip=(
+                        "固定=用「LoRA 数量」；范围随机=在「最少个数」~「最多个数」之间随机。\n"
+                        "注意：范围随机时「LoRA 数量」不生效；最少个数大于最多个数时按最少个数算。"
+                    ),
+                ),
+                io.Int.Input("lora_count_min", default=1, min=1, max=10, advanced=True,
+                             tooltip="范围随机时的最少个数（1~10）。只在数量模式=范围随机 时生效。"),
+                io.Int.Input("lora_count_max", default=1, min=1, max=10, advanced=True,
+                             tooltip="范围随机时的最多个数（1~10）。只在数量模式=范围随机 时生效。"),
+                io.Combo.Input(
+                    "lora_dir",
+                    options=lora_dirs,
+                    default=LORA_ALL,
+                    tooltip=(
+                        "LoRA 目录（models/loras 下的子目录，含更深层），默认「（全部）」。\n"
+                        "注意：只限制随机 / 批量 / 轮转的候选范围，固定模式不看它；"
+                        "换目录会刷新「LoRA 名称」清单，但不会清掉已经选好的名字。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "lora_name",
+                    options=lora_list,
+                    default="",
+                    tooltip=(
+                        "固定模式要挂的 LoRA（留空=不挂）。\n"
+                        "注意：只在 LoRA 模式=固定 时生效；清单来自当前「LoRA 目录」，"
+                        "换目录后已选名字如果不在新清单里，执行时按原名去找。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "lora_weight_mode",
+                    options=["固定", "范围随机", "多权重列表"],
+                    default="固定",
+                    tooltip=(
+                        "LoRA 权重怎么取：固定=用「权重」；范围随机=在「权重下限」~「权重上限」之间随机；"
+                        "多权重列表=按「权重列表」依次循环。\n"
+                        "注意：三种模式互斥；「权重抖动」会在最终值上再叠一层随机。"
+                    ),
+                ),
+                io.Float.Input(
+                    "lora_weight",
+                    default=1.0,
+                    min=0.0,
+                    max=2.0,
+                    step=0.05,
+                    tooltip="固定权重（0~2，默认 1.0）。只在权重模式=固定 时生效。",
+                ),
+                io.Float.Input("lora_weight_min", default=0.6, min=0.0, max=2.0, step=0.05,
+                               tooltip="范围随机的下限（0~2）。只在权重模式=范围随机 时生效；大于上限时按下限算。",
+                               advanced=True),
+                io.Float.Input("lora_weight_max", default=1.0, min=0.0, max=2.0, step=0.05,
+                               tooltip="范围随机的上限（0~2）。只在权重模式=范围随机 时生效。",
+                               advanced=True),
+                io.String.Input(
+                    "lora_weights",
+                    default="",
+                    advanced=True,
+                    tooltip=(
+                        "多权重列表：逗号分隔，例如 0.6, 0.8, 1.0，按顺序循环取。\n"
+                        "注意：只在权重模式=多权重列表 时生效；留空会退回 1.0。"
+                    ),
+                ),
+                io.Float.Input(
+                    "lora_weight_jitter",
+                    default=0.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    advanced=True,
+                    tooltip=(
+                        "权重抖动：在最终权重上再加 ±该值的随机量（0~1，0=关闭），结果夹在 0~2。\n"
+                        "注意：对三种权重模式都生效；范围随机时可能被顶到上下限。"
+                    ),
+                ),
+                io.Boolean.Input(
+                    "lora_trigger_switch",
+                    default=True,
+                    label_on="拼接触发词",
+                    label_off="不拼接触发词",
+                    tooltip=(
+                        "是否把 LoRA 触发词拼进提示词。触发词来源：LoRA 同目录的 "
+                        "<同名>.trigger.txt / <同名>.txt、手动填的触发词、动态触发词端口。\n"
+                        "注意：关掉后三处触发词都不会出现在提示词里；多个 LoRA 的触发词会合并去重。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "lora_trigger_pos",
+                    options=["段首", "段尾"],
+                    default="段首",
+                    tooltip="触发词放在提示词段首还是段尾。只在拼接触发词开启时生效。",
+                ),
+                io.Combo.Input(
+                    "lora_trigger_layout",
+                    options=["整段一行", "每 LoRA 一行"],
+                    default="整段一行",
+                    tooltip=(
+                        "触发词排版：整段一行（逗号分隔）或每个 LoRA 一行。\n"
+                        "注意：多行排版会改变提示词的换行结构，对换行敏感的工作流要留意。"
+                    ),
+                ),
+                io.String.Input(
+                    "lora_trigger_sep",
+                    default=", ",
+                    advanced=True,
+                    tooltip="触发词与提示词 / LoRA 标签之间的分隔符（默认「, 」）。填空串会把两段直接粘在一起。",
+                ),
+                io.Float.Input(
+                    "lora_clip_weight",
+                    default=-1.0,
+                    min=-1.0,
+                    max=2.0,
+                    step=0.05,
+                    advanced=True,
+                    tooltip=(
+                        "CLIP 权重：小于 0（默认 -1）表示不写，只输出 <lora:名字:权重>；"
+                        "大于等于 0 时输出 <lora:名字:权重:CLIP权重>。\n"
+                        "注意：多数模型只认一个权重，随手填会让标签含义变成两段。"
+                    ),
+                ),
+                io.String.Input(
+                    "lora_trigger_text",
+                    multiline=True,
+                    default="",
+                    advanced=True,
+                    tooltip=(
+                        "手动追加的触发词（逗号或换行分隔），会和 sidecar / 动态端口读到的触发词合并去重。\n"
+                        "注意：只在拼接触发词开启时生效。"
+                    ),
+                ),
+                io.String.Input(
+                    "trigger_text",
+                    optional=True,
+                    force_input=True,
+                    tooltip=(
+                        "动态触发词端口（字符串线）：接 LoraManager 这类加载器的触发词输出；"
+                        "没接线或静音时忽略。\n"
+                        "注意：这条线只提供触发词，不提供 LoRA 名称与权重。"
+                    ),
+                ),
+                io.Int.Input(
+                    "lora_seed_offset",
+                    default=0,
+                    min=0,
+                    max=999999,
+                    advanced=True,
+                    tooltip=(
+                        "LoRA 抽取用的种子偏移（0~999999）：不动主种子就能单独换一批 LoRA。\n"
+                        "注意：只影响 LoRA 抽取，不影响分支与词库行的抽取。"
+                    ),
+                ),
+                io.Int.Input(
+                    "dispatch_index",
+                    default=-1,
+                    min=-1,
+                    max=100000,
+                    advanced=True,
+                    tooltip=(
+                        "派发模式下要输出第几条（0 起，-1=不指定）。点面板「批量排队」时会按条自动写入。\n"
+                        "注意：超出本批条数会夹到最后一条并在报告里说明；关闭派发模式时无效。"
+                    ),
+                ),
+                io.Int.Input(
+                    "dispatch_cursor",
+                    default=-1,
+                    min=-1,
+                    max=10000000,
+                    advanced=True,
+                    tooltip=(
+                        "本批开始时的游标位置（前端排队时写入并固定）：整批执行期间即使游标被别处推进，"
+                        "这一批也不会错位。\n"
+                        "注意：手工改它会让整批从指定位置开始取行。"
+                    ),
+                ),
+                io.Boolean.Input(
+                    "dispatch_mode",
+                    default=False,
+                    advanced=True,
+                    label_on="派发模式",
+                    label_off="整批输出",
+                    tooltip=(
+                        "开启后本节点只输出「派发序号」那一条（配合面板「批量排队」逐条发送）。\n"
+                        "注意：直接单跑而不排队时只会出 1 条；关闭时整批以提示词列表输出。"
+                    ),
+                ),
+                # 下面两个只被前端面板消费（后端只负责接收，保证控件值能随工作流保存）
+                io.Boolean.Input(
+                    "auto_clean_stop",
+                    default=True,
+                    advanced=True,
+                    label_on="停止时清理剩余",
+                    label_off="停止时保留剩余",
+                    tooltip=(
+                        "面板行为：执行被「停止 / 中断」时，自动清掉本批还没跑的任务（只删本批）。\n"
+                        "注意：只对面板「批量排队」产生的那一批生效，不会碰别的节点排的队。"
+                    ),
+                ),
+                io.Boolean.Input(
+                    "auto_clean_error",
+                    default=True,
+                    advanced=True,
+                    label_on="出错时清理剩余",
+                    label_off="出错时保留剩余",
+                    tooltip=(
+                        "面板行为：执行报错时，自动清掉本批还没跑的任务（只删本批）。\n"
+                        "注意：同上，只针对本批；想保留现场排查就关掉它。"
+                    ),
+                ),
+            ],
+            outputs=[
+                io.String.Output("text", display_name="text",
+                                 tooltip="第一条最终提示词（已含触发词与 LoRA 标签）。接正面提示词编码。"),
+                io.String.Output("text_list", display_name="text_list", is_output_list=True,
+                                 tooltip="本批全部提示词（列表）。批量时下游按列表逐条执行；单条时只有 1 项。"),
+                io.String.Output("lora_list", display_name="lora_list", is_output_list=True,
+                                 tooltip="每条任务对应的 LoRA 标签串（列表），与提示词列表一一对应。想单独使用 LoRA 语法就接它。"),
+                io.String.Output("lora_syntax", display_name="lora_syntax",
+                                 tooltip="第一条任务的 LoRA 标签串（单个字符串），用于预览或拼进固定模板。"),
+                io.String.Output("picked", display_name="picked",
+                                 tooltip="本次命中的词库行摘要，只用来核对取到了什么（别接给模型）。"),
+            ],
+            description=(
+                "一份模板 + 词库，一次产出多条提示词，并可给每条挂随机/轮转的 LoRA 与触发词。"
+                "相当于把「通配符随机提示词 + 批量提示词脚本 + 随机 LoRA 加载器」合进一个节点："
+                "词库只读本插件自己的目录（默认词库目录、插件自带 wildcards、wildcard_roots.txt 登记的路径），"
+                "**不再读取任何第三方插件的词库**；批量结果可直接用提示词列表喂下游，"
+                "也能点面板「批量排队」逐条送执行，停止或出错时自动清掉本批剩余任务。"
+                "界面分三页：词库与取值 / LoRA / 高级与派发。"
+            ),
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        """缓存指纹：顺序/逐行推进/批量/轮转随游标变化，其余随模板与词库文件变化。"""
+        try:
+            return engine.fingerprint(**kwargs)
+        except Exception:
+            return float("NaN")
+
+    @classmethod
+    def execute(cls, template="", wildcard_dir="", wildcard_file=engine.WHOLE_DIR,
+                pick_mode="随机", seed=0, max_tasks=100, batch_source="按行",
+                line_index=1, state_key=-1, max_depth=64, sequence_scope="仅词库行",
+                lora_mode="不使用", lora_count=1, lora_count_mode="固定",
+                lora_count_min=1, lora_count_max=1, lora_dir=LORA_ALL, lora_name="",
+                lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
+                lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
+                lora_trigger_switch=True, lora_trigger_pos="段首",
+                lora_trigger_layout="整段一行", lora_trigger_sep=", ",
+                lora_clip_weight=-1.0, lora_trigger_text="", trigger_text=None,
+                lora_seed_offset=0, dispatch_index=-1, dispatch_mode=False,
+                dispatch_cursor=-1, auto_clean_stop=True, auto_clean_error=True):
+        if lora_dir == LORA_ALL:
+            lora_dir = ""
+        if wildcard_file is None:
+            wildcard_file = engine.WHOLE_DIR
+
+        res = engine.run_node(
+            template=template, wildcard_dir=wildcard_dir or "",
+            wildcard_file=wildcard_file, pick_mode=pick_mode, seed=seed,
+            max_tasks=max_tasks, batch_source=batch_source, line_index=line_index,
+            state_key=state_key, max_depth=max_depth, sequence_scope=sequence_scope,
+            lora_mode=lora_mode, lora_count=lora_count, lora_count_mode=lora_count_mode,
+            lora_count_min=lora_count_min, lora_count_max=lora_count_max,
+            lora_dir=lora_dir, lora_name=lora_name,
+            lora_weight_mode=lora_weight_mode, lora_weight=lora_weight,
+            lora_weight_min=lora_weight_min, lora_weight_max=lora_weight_max,
+            lora_weights=lora_weights, lora_weight_jitter=lora_weight_jitter,
+            lora_trigger_switch=lora_trigger_switch, lora_trigger_pos=lora_trigger_pos,
+            lora_trigger_layout=lora_trigger_layout, lora_trigger_sep=lora_trigger_sep,
+            lora_clip_weight=lora_clip_weight, lora_trigger_text=lora_trigger_text,
+            trigger_text=trigger_text, lora_seed_offset=lora_seed_offset,
+            dispatch_index=dispatch_index, dispatch_mode=dispatch_mode,
+            dispatch_cursor=dispatch_cursor,
+        )
+
+        # ui 必须带列表值：后端按可迭代展开，前端面板据此刷新状态行
+        ui = {
+            "resolved": [res["text"]],
+            "picked": [res["picked"]],
+            "report": [res["report"]],
+        }
+        return io.NodeOutput(
+            res["text"], res["text_list"], res["lora_list"],
+            res["lora_syntax"], res["picked"], ui=ui,
+        )

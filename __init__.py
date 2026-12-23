@@ -42,6 +42,8 @@ from .image_cache_preview import (
     saved_abs_path as _image_cache_saved_abs,
 )
 from .image_cache_save import ImageCacheSave, save_cached_gid as _image_cache_save_gid
+from . import wildcard_engine as _wc
+from .text_wildcard import TextWildcardProcessor
 
 
 # 支持 reference_latents（in-context 参考图）编辑机制的模型类名 → 该模型所需的 reference_latents_method。
@@ -536,7 +538,7 @@ WEB_DIRECTORY = "./web"
 
 class SplitInpaintExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [SplitInpaint, TextCacheWithHistory, SaveImageMetadata, ImageCompare, ImageScaling, ImageCachePreview, ImageCacheSave]
+        return [SplitInpaint, TextCacheWithHistory, SaveImageMetadata, ImageCompare, ImageScaling, ImageCachePreview, ImageCacheSave, TextWildcardProcessor]
 
 
 async def comfy_entrypoint() -> SplitInpaintExtension:
@@ -802,6 +804,157 @@ async def _sim_prefix_state_post(request):
     return web.json_response({"ok": bool(_sim_save_prefix_state(data))})
 
 
+# ==================== 多功能文本通配符（TextWildcardProcessor）API ====================
+# 面板需要的只读清单 / 计数 / 轮转状态重置 / 批量排队清理。
+# 词库扫描可能较慢（Impact 目录两三千个 txt），统一丢线程池，不阻塞事件循环。
+
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/dirs")
+async def _wc_dirs_route(request):
+    force = str(request.query.get("refresh", "")).lower() in ("1", "true", "yes")
+    try:
+        if force:
+            _wc.invalidate_index()
+        data = await asyncio.to_thread(_wc.build_index, force)
+        dirs = await asyncio.to_thread(_wc.list_dirs)
+        return web.json_response({
+            "dirs": dirs,
+            "file_count": len(data.get("files", [])),
+            "lora_dirs": await asyncio.to_thread(_wc.lora_dirs),
+            # 配置了但当前不存在的根（含尚未创建的插件自带 wildcards/），面板据此提示
+            "missing": await asyncio.to_thread(_wc.missing_roots),
+        })
+    except Exception as e:
+        return web.json_response({"dirs": [], "file_count": 0, "lora_dirs": [],
+                                  "missing": [], "error": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/files")
+async def _wc_files_route(request):
+    try:
+        files = await asyncio.to_thread(_wc.list_files, request.query.get("dir", ""))
+        return web.json_response({"files": files, "whole": _wc.WHOLE_DIR})
+    except Exception as e:
+        return web.json_response({"files": [_wc.WHOLE_DIR], "whole": _wc.WHOLE_DIR,
+                                  "error": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/lora_names")
+async def _wc_lora_names_route(request):
+    try:
+        names = await asyncio.to_thread(_wc.lora_names_in, request.query.get("dir", ""))
+        return web.json_response({"names": [""] + list(names)})
+    except Exception as e:
+        return web.json_response({"names": [""], "error": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/last")
+async def _wc_last_route(request):
+    try:
+        snap = _wc.state_snapshot(request.query.get("key", "0"))
+    except Exception:
+        snap = {"seq": {}, "lora_seq": {}, "last": {}}
+    return web.json_response(snap)
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/count")
+async def _wc_count_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        res = await asyncio.to_thread(
+            _wc.preview_counts,
+            data.get("template", ""),
+            data.get("wildcard_dir", ""),
+            data.get("wildcard_file", _wc.WHOLE_DIR),
+            data.get("max_depth", 64),
+            data.get("pick_mode", "随机"),
+            data.get("batch_source", "按行"),
+            data.get("max_tasks", 100),
+            data.get("state_key", 0),
+        )
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    res["ok"] = True
+    return web.json_response(res)
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/state/reset")
+async def _wc_state_reset_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    key = data.get("key", None)
+    what = data.get("what", "all")
+    allow_all = bool(data.get("all"))
+    res = _wc.reset_state_checked(key, what, allow_all)
+    if not res.get("ok"):
+        return web.json_response(res, status=400)
+    return web.json_response(res)
+
+
+# 批量清理：只按 extra_data.0daye_batch.id 精确删除，绝不 wipe_queue
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/batch/cancel")
+async def _wc_batch_cancel_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    action = data.get("action", "remaining")
+    if action not in ("remaining", "current", "both"):
+        action = "remaining"
+    try:
+        res = _wc.cancel_batch(queue, str(data.get("batch_id") or ""), action,
+                               data.get("node", None))
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    res["ok"] = True
+    return web.json_response(res)
+
+
+# 只读：pending 里同节点但没有批次标记的历史排队项（交给用户手动删）
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/queue/siblings")
+async def _wc_queue_siblings_route(request):
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    try:
+        items = _wc.list_same_node_pending(queue, request.query.get("node", ""))
+    except Exception as e:
+        return web.json_response({"items": [], "error": str(e)}, status=500)
+    return web.json_response({"items": items})
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/queue/delete")
+async def _wc_queue_delete_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        queue = PromptServer.instance.prompt_queue
+    except Exception:
+        queue = None
+    ids = data.get("ids") or []
+    try:
+        res = _wc.delete_queue_items_checked(queue, data.get("node", ""), ids)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    res["ok"] = True
+    return web.json_response(res)
+
+
 # Fallback: old-style node registration for backward compatibility
 NODE_CLASS_MAPPINGS = {
     "SplitInpaint": SplitInpaint,
@@ -811,6 +964,7 @@ NODE_CLASS_MAPPINGS = {
     "0DAYE_ImageScaling": ImageScaling,
     "0DAYE_ImageCachePreview": ImageCachePreview,
     "0DAYE_ImageCacheSave": ImageCacheSave,
+    "TextWildcardProcessor": TextWildcardProcessor,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     # 英文基准（ComfyUI 官方 i18n 约定）；中文显示名由 locales/zh/nodeDefs.json 提供
@@ -821,4 +975,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "0DAYE_ImageScaling": "Image Scaling",
     "0DAYE_ImageCachePreview": "Image Cache Preview",
     "0DAYE_ImageCacheSave": "Image Cache Preview & Save",
+    "TextWildcardProcessor": "Text Wildcard Processor",
 }

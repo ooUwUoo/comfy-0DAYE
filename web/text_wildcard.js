@@ -1,0 +1,1255 @@
+// 多功能文本通配符（TextWildcardProcessor）前端面板 —— comfy_0DAYE
+// 节点体内是一块 DOM 面板：状态行（词库/行数/组合数/本批/游标/LoRA）+ 8 个操作按钮，
+// 高度可由底部手柄单独拖动，持久化在 node.properties.odWcH（随工作流保存）。
+//
+// 关键机制（与 history_panel.js 同源，勿改坏）：
+//   LiteGraph：_arrangeWidgets/distributeSpace 在「有 computeLayoutSize 的 widget」间均分富余高度
+//     → 面板钉死 computeLayoutSize min=max=p.h（不参与分配）；
+//   Nodes 2.0：widget 由 CSS Grid 渲染，行高只有 auto（hasLayoutSize=true，参与均分）与
+//     min-content（固定为内容高）两种 → 必须让 computeLayoutSize 呈现为 null
+//     （hasLayoutSize=false → min-content 行）+ root 元素写死 flex:none + 像素高。
+//   引擎设置切换【不刷新页面】（bundle 实测无 onChange/reload）→ 所有引擎判定必须现查
+//   isVueNodes()、禁止按挂载时锁存。
+//
+// 批量排队（派发模式）：
+//   前端直接 POST /prompt，逐条发送、每条带 client-minted prompt_id 与
+//   extra_data.0daye_batch={id,node,index,total,ts}，并把 inputs.dispatch_index 改成该条序号
+//   （后端在派发模式期间冻结轮转游标，保证整批清单稳定）。
+//   停止/出错时按 batch.id 精确清理剩余任务 —— 只删本批，绝不 wipe_queue。
+import { app } from "../../../scripts/app.js";
+import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPanelResync } from "./od_engine.js";
+import {
+  decideStateKey, buildStatusLines, keyConflictText, batchMetaText, missingRootsText,
+  planSeeds, batchOneText, autoTemplateRef, CTRL_WIDGET,
+  PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
+  mergeOptions,
+} from "./text_wildcard_core.js";
+
+const NODE_NAME = "TextWildcardProcessor";
+const PANEL_H = 156; // 默认面板高度（px）
+const PANEL_MIN = 96; // 面板最小高度
+const PANEL_MAX = 600; // 面板最大高度
+const COUNT_DEBOUNCE = 500; // 统计请求去抖（ms）
+const COUNT_TIMEOUT = 600; // 统计请求超时（ms）→ 按 >1e6 下限显示
+const BATCH_PROP = "odWcBatch"; // node.properties 里记录本批 {id,total,sent,ts}
+
+const STYLE_ID = "0daye-wcpanel-style";
+
+function ensureStyle() {
+  if (document.getElementById(STYLE_ID)) return;
+  const el = document.createElement("style");
+  el.id = STYLE_ID;
+  el.textContent = `
+    /* Vue(Nodes 2.0)：DOM widget 包装 div.dom-widget 默认落 subgrid 第一子列(min-content)，
+    宽度只由内容决定、节点拉宽时不跟随。:has() 声明式跨满两列，重建包装 div 自动重新匹配。 */
+div.dom-widget:has(> .od-wc){grid-column:1 / -1;min-width:0;}
+.od-wc{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;
+      background:#16161b;color:#cfcfd6;font-family:Consolas,'Microsoft YaHei',monospace;
+      font-size:12px;line-height:1.55;padding:4px 6px;border-top:1px solid #33333c;}
+    .od-wc-status{flex:1 1 auto;min-height:0;overflow-y:auto;white-space:pre-wrap;
+      word-break:break-word;color:#c8ccd4;}
+    .od-wc-line-warn{color:#d8a657;}
+    .od-wc-btns{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:4px;}
+    .od-wc-btn{flex:none;border:1px solid #4a4a55;background:#26262d;color:#cfcfd6;
+      border-radius:3px;padding:2px 4px;font-size:11px;cursor:pointer;white-space:nowrap;
+      overflow:hidden;text-overflow:ellipsis;}
+    .od-wc-btn:hover{border-color:#7a7a88;background:#33333c;}
+    .od-wc-btn.od-wc-danger:hover{border-color:#a06060;background:#3a2a2c;color:#f0d0d0;}
+    .od-wc-btn:disabled{opacity:.45;cursor:default;}
+    .od-wc-grip{flex:none;height:8px;cursor:ns-resize;margin:2px -6px -4px;
+      background:linear-gradient(to bottom,transparent 2px,#3a3a44 2px,#3a3a44 3px,transparent 3px,
+        transparent 5px,#3a3a44 5px,#3a3a44 6px,transparent 6px);}
+    .od-wc-grip:hover{background-color:#2a2a31;}
+    /* 标签栏：固定 28px、margin:0（旧引擎元素高 = 行高 - margin*2），三页等分 */
+    .od-wc-tabs{display:flex;align-items:stretch;gap:4px;height:28px;margin:0;padding:2px 0;
+      box-sizing:border-box;width:100%;}
+    .od-wc-tabs button{flex:1 1 0;min-width:0;border:1px solid #3a3a44;background:#1c1c22;
+      color:#a9a9b4;border-radius:3px;font-size:11px;font-family:inherit;cursor:pointer;
+      padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .od-wc-tabs button:hover{border-color:#6a6a78;color:#dedee6;}
+    .od-wc-tabs button.on{border-color:#8a6;background:#26301f;color:#cfe8c0;}
+  `;
+  document.head.appendChild(el);
+}
+
+// —— 面板高度状态：p.h（节点单位），持久化到 node.properties.odWcH ——
+function clampPanelH(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return PANEL_H;
+  return Math.max(PANEL_MIN, Math.min(PANEL_MAX, n));
+}
+function readStoredPanelH(node) {
+  return clampPanelH(node?.properties?.odWcH);
+}
+function persistPanelH(node, h) {
+  try {
+    node.properties = node.properties || {};
+    node.properties.odWcH = h;
+  } catch (_) {}
+}
+
+// Vue 模式写死像素高（+flex:none 压过包装层 flex:1）；旧版交给布局层分配
+function applyPanelRootH(p) {
+  if (isVueNodes()) {
+    p.root.style.flex = "none";
+    p.root.style.height = `${p.h}px`;
+  } else {
+    p.root.style.flex = "";
+    p.root.style.height = "100%";
+  }
+}
+
+// 前端公式 = (widget.width ?? node.width) - margin*2，残留 width 会压过 node.width
+function lockWidgetWidth(w) {
+  if (!w || w._odWidthLocked) return;
+  try {
+    Object.defineProperty(w, "width", {
+      configurable: true,
+      get() {
+        const nw = Math.round(Number(this.node?.size?.[0])) || 0;
+        return nw;
+      },
+      set() {},
+    });
+    w._odWidthLocked = true;
+  } catch (_) {}
+}
+
+function pinRootW(node, p) {
+  if (!p?.root || !node) return;
+  const nw = Math.round(Number(node.size?.[0])) || 0;
+  if (nw < 80) return;
+  const want = `${nw - 20}px`;
+  if (p.root.style.width !== want) p.root.style.width = want;
+}
+
+function widgetOf(node, name) {
+  return node.widgets?.find((w) => w.name === name);
+}
+function wv(node, name, dflt) {
+  const w = widgetOf(node, name);
+  if (!w || w.value === undefined || w.value === null) return dflt;
+  return w.value;
+}
+function setWidgetOptions(node, name, options) {
+  const w = widgetOf(node, name);
+  if (!w) return;
+  const merged = mergeOptions(options, w.value);
+  if (!merged.values.length) return;
+  try {
+    w.options = w.options || {};
+    w.options.values = merged.values;
+    w.value = merged.value;
+  } catch (_) {}
+}
+
+// —— state_key=-1（自动）时写入当前节点实例编号 ——
+// —— state_key 分配 ——
+// properties.odWcStateKey 记录「这个 state_key 当初是为哪个节点实例写的」：
+// 复制/粘贴（或粘进别的工作流）会换 node.id 但保留控件值，若不跟着改，两个节点就共用
+// 一份游标 —— 顺序/逐行推进互相踩，表现为「跳行/重复」。判定逻辑在 core 里（可离线单测）。
+const KEY_PROP = "odWcStateKey";
+function autoAssignKey(node) {
+  const kw = widgetOf(node, "state_key");
+  if (!kw) return;
+  node.properties = node.properties || {};
+  const res = decideStateKey({
+    cur: kw.value,
+    owner: node.properties[KEY_PROP],
+    nodeId: node.id,
+  });
+  if (res.changed) kw.value = res.value;
+  if (res.owner != null) node.properties[KEY_PROP] = res.owner;
+}
+
+function uuid() {
+  try {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  } catch (_) {}
+  return "0daye-" + Date.now().toString(16) + "-" + Math.random().toString(16).slice(2, 10);
+}
+function clientId() {
+  try {
+    return app.api?.clientId || app.api?.client_id || "0daye";
+  } catch (_) {
+    return "0daye";
+  }
+}
+
+// —— 状态文本（拼装逻辑在 core，便于离线单测）——
+function renderStatus(node) {
+  const st = node._odWc;
+  if (!st) return;
+  const s = st.stat || {};
+  const { lines, warn } = buildStatusLines({
+    dir: wv(node, "wildcard_dir", ""),
+    file: wv(node, "wildcard_file", "（整个目录）"),
+    lines: s.lines,
+    files: s.files,
+    combo: s.combo,
+    batch: s.batch,
+    cursor: st.cursor,
+    loraMode: wv(node, "lora_mode", "不使用"),
+    loraText: s.lora,
+    last: st.last,
+    warn: s.warn,
+    notice: s.notice,
+    decWarn: s.decWarn,
+    oneBatch: batchOneText({ pickMode: wv(node, "pick_mode", "随机"),
+                            batch: s.batch, lines: s.lines }),
+    keyConflict: keyConflictText(app.graph?._nodes || app.graph?.nodes || [], node.id,
+                                 wv(node, "state_key", node.id)),
+    missingRoots: missingRootsText(st.missingRoots),
+    batchMeta: batchMetaText(wv(node, "pick_mode", "随机"),
+                             !!wv(node, "dispatch_mode", false), s.batch),
+  });
+  st.statusEl.textContent = lines.join("\n");
+  st.statusEl.className = "od-wc-status" + (warn ? " od-wc-line-warn" : "");
+}
+
+// —— 统计（去抖 + 过期丢弃 + 超时下限）——
+function scheduleCount(node, delay = COUNT_DEBOUNCE) {
+  const st = node._odWc;
+  if (!st) return;
+  clearTimeout(st.countTimer);
+  st.countTimer = setTimeout(() => { requestCount(node); }, delay);
+}
+
+async function requestCount(node) {
+  const st = node._odWc;
+  if (!st) return;
+  const mySeq = ++st.countSeq;
+  const body = {
+    template: wv(node, "template", ""),
+    wildcard_dir: wv(node, "wildcard_dir", ""),
+    wildcard_file: wv(node, "wildcard_file", "（整个目录）"),
+    max_depth: wv(node, "max_depth", 64),
+    pick_mode: wv(node, "pick_mode", "随机"),
+    batch_source: wv(node, "batch_source", "按行"),
+    max_tasks: wv(node, "max_tasks", 100),
+    state_key: Number(wv(node, "state_key", node.id)) || 0,
+  };
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  const to = setTimeout(() => { try { ac?.abort(); } catch (_) {} }, COUNT_TIMEOUT);
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/count", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ac?.signal,
+    });
+    clearTimeout(to);
+    if (mySeq !== st.countSeq) return; // 过期响应丢弃
+    if (!r.ok) throw new Error(String(r.status));
+    const d = await r.json();
+    if (!d?.ok) throw new Error(d?.error || "count");
+    st.stat = {
+      combo: d.combo_text,
+      lines: d.lines,
+      files: d.files,
+      batch: d.batch,
+      warn: d.unknown ? "词库含循环引用，组合数无法精确统计" : "",
+      notice: d.notice || "",
+    };
+    // 游标：排队时固化它，保证整批清单不随别处的推进而漂移
+    if (typeof d.cursor === "number") st.cursor = d.cursor;
+    const dec = d.decode || {};
+    const badDec = (Number(dec.gbk) || 0) + (Number(dec.latin1) || 0);
+    if (badDec > 0) {
+      const nm = Array.isArray(dec.names) && dec.names.length ? `（${dec.names.join("、")}）` : "";
+      st.stat.decWarn = `${badDec} 个词库按 GBK/latin-1 解码${nm}，如显示乱码请另存为 UTF-8`;
+    }
+  } catch (e) {
+    clearTimeout(to);
+    if (mySeq !== st.countSeq) return;
+    st.stat = Object.assign({}, st.stat, {
+      combo: ">1e6",
+      batch: st.stat?.batch ?? 1,
+      warn: "统计超时，组合数按 >1e6 显示（可点「重新统计」重试）",
+    });
+  }
+  renderStatus(node);
+}
+
+// 写控件值：LiteGraph 直接改 value；Nodes 2.0 的文本框/DOM 控件还要同步内部元素再重绘
+function setWidgetValue(node, name, value) {
+  const w = widgetOf(node, name);
+  if (!w) return false;
+  w.value = value;
+  try {
+    if (w.inputEl && w.inputEl.value !== value) w.inputEl.value = value;
+  } catch (_) {}
+  try {
+    node.setDirtyCanvas?.(true, true);
+    app.graph?.setDirtyCanvas?.(true, true);
+  } catch (_) {}
+  return true;
+}
+
+// 选好词库文件后自动填 __文件名__（模板为空、或仍是上次自动填的那条时才动）
+function applyAutoTemplate(node) {
+  const tw = widgetOf(node, "template");
+  const fw = widgetOf(node, "wildcard_file");
+  if (!tw || !fw) return false;
+  node.properties = node.properties || {};
+  const res = autoTemplateRef({
+    template: tw.value,
+    prevAuto: node.properties.odWcAutoTpl,
+    file: fw.value,
+  });
+  if (!res) return false;
+  setWidgetValue(node, "template", res.template);
+  node.properties.odWcAutoTpl = res.auto || "";
+  return true;
+}
+
+// —— 词库清单刷新（刷新词库按钮 / 切换目录）——
+async function refreshDirs(node, force, silent) {
+  const st = node._odWc;
+  if (!st) return;
+  try {
+    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/dirs?refresh=${force ? 1 : 0}`);
+    if (!r.ok) throw new Error(String(r.status));
+    const d = await r.json();
+    if (Array.isArray(d?.dirs) && d.dirs.length) {
+      setWidgetOptions(node, "wildcard_dir", d.dirs);
+      st.stat.files = d.file_count;
+    }
+    if (Array.isArray(d?.lora_dirs)) {
+      setWidgetOptions(node, "lora_dir", ["（全部）"].concat(d.lora_dirs));
+    }
+    // 配置了但当前不存在的词库根（路径写错 / 目录被删 / 移动硬盘没插）
+    st.missingRoots = Array.isArray(d?.missing) ? d.missing : [];
+    await refreshFiles(node);
+    await refreshLoraNames(node);
+    if (!silent) node._odWc.last = force ? "已刷新词库清单" : "";
+    scheduleCount(node, 0);
+  } catch (_) {
+    if (!silent) node._odWc.last = "刷新词库失败（后端路由不可用？）";
+    renderStatus(node);
+  }
+}
+
+async function refreshFiles(node) {
+  const dir = wv(node, "wildcard_dir", "");
+  try {
+    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/files?dir=${encodeURIComponent(dir)}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (Array.isArray(d?.files) && d.files.length) setWidgetOptions(node, "wildcard_file", d.files);
+  } catch (_) {}
+}
+
+async function refreshLoraNames(node) {
+  const dir = wv(node, "lora_dir", "（全部）");
+  const q = dir === "（全部）" ? "" : dir;
+  try {
+    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/lora_names?dir=${encodeURIComponent(q)}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (Array.isArray(d?.names)) setWidgetOptions(node, "lora_name", d.names);
+  } catch (_) {}
+}
+
+async function resetRotation(node, btn) {
+  const key = Number(wv(node, "state_key", node.id));
+  const isAll = !(key >= 0);
+  let payload;
+  if (isAll) {
+    if (!window.confirm("state_key=-1：这会把【所有节点】的轮转游标一起清空（顺序/逐行推进将从头开始）。确定继续吗？")) return;
+    payload = { key: -1, what: "all", all: true };   // 后端要求显式 all:true 才允许清全部
+  } else {
+    if (!window.confirm(`确定重置本节点的轮转游标吗？（state_key=${key}，顺序/逐行推进将从第一行重新开始）`)) return;
+    payload = { key, what: "all" };
+  }
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/state/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.ok) throw new Error(d?.error || String(r.status));
+    node._odWc.cursor = 0;
+    renderStatus(node);
+    flash(btn, "已重置");
+  } catch (e) {
+    node._odWc.last = `重置失败：${e?.message || e}`;
+    renderStatus(node);
+    flash(btn, "重置失败");
+  }
+}
+
+function flash(btn, text) {
+  if (!btn) return;
+  const old = btn.textContent;
+  btn.textContent = text;
+  btn.disabled = true;
+  setTimeout(() => {
+    btn.textContent = old;
+    btn.disabled = false;
+  }, 1200);
+}
+
+// 忙碌态：批量排队期间把 8 个按钮全部禁用，避免重复排队/误清队列
+function setBusy(node, on) {
+  const st = node._odWc;
+  if (!st) return;
+  st.busy = !!on;
+  for (const b of Array.from(st.btns?.children || [])) {
+    if (on) {
+      if (!b.dataset.odWcLabel) b.dataset.odWcLabel = b.textContent;
+      b.disabled = true;
+    } else {
+      b.disabled = false;
+      if (b.dataset.odWcLabel) b.textContent = b.dataset.odWcLabel;
+    }
+  }
+}
+
+// —— 批量排队：逐条 POST /prompt（派发模式），支持中途精确清理 ——
+async function queueBatch(node, btn) {
+  const st = node._odWc;
+  if (st?.busy) return;
+  const pick = wv(node, "pick_mode", "随机");
+  if (pick !== "全部(批量)") {
+    flash(btn, "仅批量模式");
+    return;
+  }
+  // 条数以「刚统计到的结果」为准：统计失败就不排队，避免静默只排 1 条
+  await requestCount(node);
+  const total = Math.max(0, Math.min(1000, Number(st?.stat?.batch) || 0));
+  if (!total) {
+    flash(btn, "统计失败");
+    st.last = "批量排队已中止：统计未取到本批条数，请点「重新统计」后重试";
+    renderStatus(node);
+    return;
+  }
+  if (!window.confirm(`将排队 ${total} 条任务（每条独立执行，可在面板中途停止并清空剩余），继续？`)) return;
+
+  let wf;
+  try {
+    wf = await app.graphToPrompt();
+  } catch (_) {
+    flash(btn, "取工作流失败");
+    return;
+  }
+  const srcPrompt = wf?.output;
+  if (!srcPrompt || !srcPrompt[String(node.id)]) {
+    flash(btn, "节点未在提示词里");
+    return;
+  }
+
+  const batchId = uuid();
+  const sent = [];
+  // 固化起始游标：批次执行期间即使游标被别的执行推进，整批清单也不会错位
+  const pinCursor = Number.isFinite(Number(st.cursor)) ? Number(st.cursor) : 0;
+  // 逐条种子：randomize 时整批各不相同（否则 60 条会全用同一个种子、出图完全一样），
+  // 并把用掉的值写回控件，让工作流里的种子看得见（前端原生队列的随机化在这里不生效）
+  const seedW = widgetOf(node, "seed");
+  const ctrlW = (node.widgets || []).find((w) => w && w.name === CTRL_WIDGET);
+  const seedPlan = planSeeds({
+    mode: ctrlW?.value, seed: seedW?.value, total,
+  });
+  let failed = 0;
+  setBusy(node, true);
+  try {
+    for (let i = 0; i < total; i++) {
+      const prompt = JSON.parse(JSON.stringify(srcPrompt));
+      const inputs = prompt[String(node.id)]?.inputs;
+      if (!inputs) { failed = i + 1; break; }
+      inputs.dispatch_index = i;
+      inputs.dispatch_mode = true;
+      inputs.dispatch_cursor = pinCursor;
+      if (seedPlan.seeds.length > i) inputs.seed = seedPlan.seeds[i];
+      const pid = uuid();
+      const body = {
+        client_id: clientId(),
+        prompt_id: pid,
+        prompt,
+        extra_data: {
+          "0daye_batch": { id: batchId, node: node.id, index: i, total, ts: Date.now() },
+        },
+        front: i === 0,
+      };
+      try {
+        const r = await app.api.fetchApi("/prompt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d?.error) {
+          failed = i + 1;
+          st.err = d?.error?.message || d?.error || `HTTP ${r.status}`;
+          break;
+        }
+        sent.push(pid);
+      } catch (e) {
+        failed = i + 1;
+        st.err = String(e?.message || e);
+        break;
+      }
+    }
+  } finally {
+    setBusy(node, false);
+  }
+
+  // 种子写回：randomize/increment 用掉一批后更新控件值（fixed 不动），随工作流保存
+  if (seedW && Number.isFinite(Number(seedPlan.next)) && Number(seedW.value) !== Number(seedPlan.next)) {
+    setWidgetValue(node, "seed", seedPlan.next);
+  }
+
+  node.properties = node.properties || {};
+  node.properties[BATCH_PROP] = {
+    id: batchId, total, sent, ts: Date.now(), startCursor: pinCursor,
+  };
+  st.batch = node.properties[BATCH_PROP];
+  st.last = failed ? `队列出错：${st.err || "未知"}` : `已排队 ${sent.length}/${total} 条（批次 ${batchId.slice(0, 8)}，起 ${pinCursor}）`;
+  renderStatus(node);
+  flash(btn, failed ? "部分失败" : `已排队 ${sent.length}`);
+}
+
+async function cancelBatch(node, action, btn, which) {
+  const st = node._odWc;
+  if (st?.busy) return;
+  const cur = st?.batch;
+  const last = node.properties?.[BATCH_PROP];
+  let info;
+  if (which === "last") {
+    // 「清理上批」只处理更早的批次：同一批次请用「停止本批」
+    if (!last?.id) {
+      flash(btn, "无上批记录");
+      return;
+    }
+    if (cur?.id === last.id) {
+      flash(btn, "即当前批");
+      st.last = "这是当前批次，请用「停止本批」或「仅停当前」";
+      renderStatus(node);
+      return;
+    }
+    info = last;
+  } else {
+    info = cur || last;
+  }
+  if (!info?.id) {
+    flash(btn, "无批次记录");
+    return;
+  }
+  const label = action === "current" ? "当前任务" : "本批剩余任务";
+  if (!window.confirm(`确定停止${label}吗？（只影响批次 ${String(info.id).slice(0, 8)}，其他排队项不动）`)) return;
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ batch_id: info.id, action, node: node.id }),
+    });
+    if (!r.ok) throw new Error(String(r.status));
+    const d = await r.json();
+    st.last = `已清理 ${d.removed ?? 0} 条${d.interrupted ? "，已请求中断当前任务" : ""}`;
+    renderStatus(node);
+    flash(btn, "已停止");
+  } catch (_) {
+    flash(btn, "停止失败");
+  }
+}
+
+// 手动清理「同节点但没有批次标记」的历史排队项（只读列出 → 二次确认 → 显式 id 删除）
+async function cleanSiblings(node, btn) {
+  const st = node._odWc;
+  if (st?.busy) return;
+  try {
+    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/queue/siblings?node=${encodeURIComponent(node.id)}`);
+    if (!r.ok) throw new Error(String(r.status));
+    const d = await r.json();
+    const items = Array.isArray(d?.items) ? d.items : [];
+    if (!items.length) {
+      flash(btn, "无排队项");
+      return;
+    }
+    if (!window.confirm(`发现 ${items.length} 条同节点的历史排队项（无批次标记）。确定全部删除吗？`)) return;
+    const r2 = await app.api.fetchApi("/comfy_0DAYE/wildcard/queue/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: items.map((it) => it.id), node: node.id }),
+    });
+    const d2 = await r2.json().catch(() => ({}));
+    flash(btn, `已删 ${d2.removed ?? 0}`);
+    if (d2.ignored) {
+      st.last = `有 ${d2.ignored} 条不在白名单内已被忽略（只允许删同节点且无批次标记的项）`;
+      renderStatus(node);
+    }
+  } catch (_) {
+    flash(btn, "清理失败");
+  }
+}
+
+// —— 面板构建 ——
+function makePanel() {
+  ensureStyle();
+  const root = document.createElement("div");
+  root.className = "od-wc";
+  const status = document.createElement("div");
+  status.className = "od-wc-status";
+  status.textContent = "（状态加载中…）";
+  const btns = document.createElement("div");
+  btns.className = "od-wc-btns";
+  const grip = document.createElement("div");
+  grip.className = "od-wc-grip";
+  grip.title = "拖拽调整面板高度";
+  root.appendChild(status);
+  root.appendChild(btns);
+  root.appendChild(grip);
+  return { root, status, btns, grip };
+}
+
+function makeBtn(label, tip, danger) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "od-wc-btn" + (danger ? " od-wc-danger" : "");
+  b.textContent = label;
+  b.title = tip || label;
+  return b;
+}
+
+// —— 面板底部手柄：面板 +delta 的同时节点总高 +delta ——
+function attachResizeGrip(node, p) {
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+  p.grip.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dragging = true;
+    startY = ev.clientY;
+    startH = p.h;
+    applyPanelRootH(p);
+    try { p.grip.setPointerCapture(ev.pointerId); } catch (_) {}
+  });
+  p.grip.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    ev.stopPropagation();
+    const scale = app.canvas?.ds?.scale || 1;
+    const want = Math.round(clampPanelH(startH + (ev.clientY - startY) / scale));
+    const delta = want - p.h;
+    if (Math.abs(delta) < 0.5) return;
+    p.h = want;
+    persistPanelH(node, want);
+    applyPanelRootH(p);
+    node.setSize([node.size[0], node.size[1] + delta]);
+    node.setDirtyCanvas?.(true, true);
+  });
+  const end = () => { dragging = false; };
+  p.grip.addEventListener("pointerup", end);
+  p.grip.addEventListener("pointercancel", end);
+}
+
+// ================================================================ 标签分页
+// 机制与 web/image_cache.js 同源（那边已验证，别另发明）：
+//   · DOM 标签栏（DOM widget，固定 28px，serialize:false 不占 widgets_values 槽位）；
+//   · 非当前页控件只改 `_visibility.surfaces`（canvas/vueNode/panel → never），
+//     绝不改 widget.hidden / options.hidden / 从 node.widgets 删除 → 值不丢、序列化完整；
+//   · 每页高度记在 properties.odWcTabH[页]（随工作流保存），切页不弹跳；
+//   · 拖拽手势期间不 setSize（odWcPointerDown），松手后统一校正一次；
+//   · Nodes 2.0 写 options.surfaces / advanced 断言，旧版 canvas 面保持 shown（否则点不动）。
+const TAB_H = 28;
+const TAB_PROP = "odWcTab";
+const TAB_H_PROP = "odWcTabH";
+const TAB_DOM_NAMES = new Set(["0daye_wctabs", "0daye_wcpanel"]);
+const SETTLE_PX = 4;
+let odWcPointerDown = false;
+
+function tabWidgets(node) {
+  return (node?.widgets || []).filter(
+    (w) => w && typeof w.name === "string" && !TAB_DOM_NAMES.has(w.name));
+}
+
+// 被连线控件（含转成输入口的 widget）跨页常显，避免连线端点凭空消失
+function widgetHasLink(node, w) {
+  if (w?.link != null) return true;
+  const inp = (node?.inputs || []).find((i) => i?.name === w?.name);
+  return inp?.link != null;
+}
+
+function setWidgetTabHidden(node, w, hidden) {
+  const map = node._odWcTabVis || (node._odWcTabVis = new Map());
+  if (!map.has(w)) {
+    const s = w?._visibility?.surfaces || {};
+    map.set(w, {
+      canvas: s.canvas ?? "shown",
+      vueNode: s.vueNode ?? "shown",
+      panel: s.panel ?? "shown",
+    });
+  }
+  const vis = w._visibility || (w._visibility = {});
+  vis.surfaces = vis.surfaces || {};
+  if (hidden) {
+    vis.surfaces.canvas = "never";
+    vis.surfaces.vueNode = "never";
+    vis.surfaces.panel = "never";
+    node._odWcTabHidden?.add(w);
+  } else {
+    const o = map.get(w);
+    vis.surfaces.canvas = o.canvas;
+    vis.surfaces.vueNode = o.vueNode;
+    vis.surfaces.panel = o.panel;
+    node._odWcTabHidden?.delete(w);
+  }
+}
+
+// 状态面板 + 8 个按钮只在第一页出现
+function setPanelTabHidden(node, p, hidden) {
+  p.pageHidden = !!hidden;
+  const w = p.widget;
+  if (w) {
+    if (!p._tabVisOrig) {
+      const s = w._visibility?.surfaces || {};
+      p._tabVisOrig = {
+        canvas: s.canvas ?? "shown",
+        vueNode: s.vueNode ?? "shown",
+        panel: s.panel ?? "shown",
+      };
+    }
+    const vis = w._visibility || (w._visibility = {});
+    vis.surfaces = vis.surfaces || {};
+    if (hidden) {
+      vis.surfaces.canvas = "never";
+      vis.surfaces.vueNode = "never";
+      vis.surfaces.panel = "never";
+    } else {
+      Object.assign(vis.surfaces, p._tabVisOrig);
+    }
+  }
+  p.root.style.display = hidden ? "none" : "";
+  if (!hidden) {
+    applyPanelRootH(p);
+    renderStatus(node);
+  }
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+function applyTabPage(node, page) {
+  const tab = currentPageId({ odWcTab: page });
+  node.properties = node.properties || {};
+  node.properties[TAB_PROP] = tab;
+  node._odWcTabHidden = node._odWcTabHidden || new Set();
+  for (const w of tabWidgets(node)) {
+    const owner = pageOfWidget(w.name);
+    // 未登记的控件保持常显（宁可不分页，也不能把参数藏没）
+    const hidden = !!owner && owner !== tab && !widgetHasLink(node, w);
+    setWidgetTabHidden(node, w, hidden);
+  }
+  if (node._odWc) setPanelTabHidden(node, node._odWc, tab !== "main");
+  node._odWcTabs?.renderButtons?.();
+  assertTabsVisible(node);
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+function recordPageHeight(node, page, height) {
+  const raw = Number.isFinite(Number(height)) ? Number(height) : Number(node.size?.[1] ?? 0);
+  const h = Math.round(raw || 0);
+  if (!h) return;
+  node.properties = node.properties || {};
+  const m = node.properties[TAB_H_PROP] || (node.properties[TAB_H_PROP] = {});
+  m[pageHeightKey(page)] = h;
+}
+
+// 目标页高度：有记录用记录，但绝不低于当前可见控件的最小高（标签栏/底部按钮不被裁）
+function computePageTarget(node, page) {
+  let minH = 0;
+  try {
+    minH = Math.round(Number((node.computeSize?.() || [])[1]) || 0);
+  } catch (_) {}
+  const remembered = Math.round(Number(node.properties?.[TAB_H_PROP]?.[pageHeightKey(page)]) || 0);
+  return pageTargetH({ remembered, minH });
+}
+
+function applyPageSize(node, page) {
+  const target = computePageTarget(node, page);
+  if (!target) return;
+  const w = Math.max(1, Math.round(Number(node.size?.[0]) || 0));
+  node._odWcTabProg = (Number(node._odWcTabProg) || 0) + 1;
+  try {
+    if (Math.round(Number(node.size?.[1]) || 0) !== target) node.setSize([w, target]);
+  } finally {
+    node._odWcLastH = Math.round(Number(node.size?.[1]) || 0);
+    setTimeout(() => {
+      node._odWcTabProg = Math.max(0, (Number(node._odWcTabProg) || 0) - 1);
+    }, 0);
+  }
+}
+
+function setTabPage(node, page) {
+  const next = currentPageId({ odWcTab: page });
+  const cur = currentPageId(node.properties);
+  if (next === cur) {
+    node._odWcTabs?.renderButtons?.();
+    return;
+  }
+  if (!odWcPointerDown && !(Number(node._odWcTabProg) || 0)) {
+    recordPageHeight(node, cur, node.size?.[1]);   // 离开前先把当前页真实高度落账
+  }
+  applyTabPage(node, next);
+  applyPageSize(node, next);
+  node.graph?.setDirtyCanvas?.(true, true);
+}
+
+// 标签栏永远可见：Nodes 2.0 会按 options 重算可见性，这里钉死三面并归零 advanced，
+// 每次切页/加载/引擎切换后重新断言（与 image_cache.js 的 assertTabVisible 同款）。
+function assertTabsVisible(node) {
+  const w = node?._odWcTabs?.widget;
+  if (!w) return;
+  try { w.advanced = false; } catch (_) {}
+  try {
+    if (w.options) {
+      w.options.advanced = false;
+      w.options.surfaces = { canvas: "shown", vueNode: "shown", panel: "never" };
+    }
+  } catch (_) {}
+  const vis = w._visibility || (w._visibility = {});
+  vis.surfaces = vis.surfaces || {};
+  vis.surfaces.canvas = "shown";
+  vis.surfaces.vueNode = "shown";
+  vis.surfaces.panel = "never";
+}
+
+function createTabsWidget(node) {
+  ensureStyle();
+  const bar = document.createElement("div");
+  bar.className = "od-wc-tabs";
+  const buttons = {};
+  for (const pg of PAGES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = pg.label;
+    b.title = pg.title || pg.label;   // 悬停说明这一页放什么（两引擎都显示原生 tooltip）
+    b.dataset.page = pg.id;
+    const stop = (ev) => ev.stopPropagation();
+    b.addEventListener("pointerdown", stop);
+    b.addEventListener("mousedown", stop);
+    b.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();      // 不触发节点选中/拖动
+      setTabPage(node, pg.id);
+    });
+    buttons[pg.id] = b;
+    bar.appendChild(b);
+  }
+
+  const widget = node.addDOMWidget("0daye_wctabs", "wctabs", bar, {
+    serialize: false,
+    hideOnZoom: false,
+    hideInPanel: true,
+    margin: 0,
+    getMinHeight: () => TAB_H,
+  });
+  try {
+    const vis = widget._visibility || (widget._visibility = {});
+    vis.surfaces = vis.surfaces || {};
+    vis.surfaces.panel = "never";
+  } catch (_) {}
+  // 双引擎：旧版浮层给固定 min=max 行高；Vue 下返回 null（hasLayoutSize=false → min-content 行）
+  Object.defineProperty(widget, "computeLayoutSize", {
+    configurable: true,
+    get() {
+      return isVueNodes() ? null : () => ({ minHeight: TAB_H, maxHeight: TAB_H, minWidth: 1 });
+    },
+    set() {},
+  });
+  Object.defineProperty(widget, "computeSize", {
+    configurable: true,
+    get() {
+      return isVueNodes() ? (w) => [w ?? 1, TAB_H] : undefined;
+    },
+    set() {},
+  });
+  // 标签栏固定在最前（serialize:false，不占 widgets_values 槽位）
+  const arr = node.widgets || [];
+  const idx = arr.indexOf(widget);
+  if (idx > 0) {
+    arr.splice(idx, 1);
+    arr.splice(0, 0, widget);
+  }
+
+  node._odWcTabs = {
+    widget,
+    renderButtons() {
+      const cur = currentPageId(node.properties);
+      for (const pg of PAGES) buttons[pg.id]?.classList.toggle("on", cur === pg.id);
+    },
+    syncPanels() {
+      applyTabPage(node, currentPageId(node.properties));
+    },
+    init(restore) {
+      assertTabsVisible(node);
+      if (restore && !odWcPointerDown) recordPageHeight(node, currentPageId(node.properties), node.size?.[1]);
+      applyTabPage(node, currentPageId(node.properties));
+      applyPageSize(node, currentPageId(node.properties));
+    },
+    replay() {
+      assertTabsVisible(node);
+      applyTabPage(node, currentPageId(node.properties));
+      applyPageSize(node, currentPageId(node.properties));
+      node.graph?.setDirtyCanvas?.(true, true);
+    },
+  };
+  assertTabsVisible(node);
+  node._odWcTabs.renderButtons();
+  return widget;
+}
+
+// 手势标志 + 松手统一校正（两引擎通用，不必知道 resize 手柄在哪）
+function installGestureFlag() {
+  if (installGestureFlag.done) return;
+  installGestureFlag.done = true;
+  const settle = () => {
+    odWcPointerDown = false;
+    for (const n of nodesOfType()) {
+      try {
+        if (!n._odWcTabs) continue;
+        if (Number(n._odWcTabProg) || 0) continue;
+        recordPageHeight(n, currentPageId(n.properties), n.size?.[1]);
+      } catch (_) {}
+    }
+  };
+  window.addEventListener("pointerdown", () => { odWcPointerDown = true; }, true);
+  window.addEventListener("pointerup", settle, true);
+  window.addEventListener("pointercancel", settle, true);
+}
+
+// 尺寸记账：onResize + onDrawForeground 兜底（拖拽中不写，程序化 setSize 期间不写）
+function installTabSizeHooks(node) {
+  if (node._odWcTabSizeHooked) return;
+  node._odWcTabSizeHooked = true;
+  const prevResize = node.onResize;
+  node.onResize = function (size) {
+    const r = prevResize?.apply(this, arguments);
+    try {
+      if (!odWcPointerDown && !(Number(this._odWcTabProg) || 0)) {
+        const h = Number.isFinite(Number(size?.[1])) ? Number(size[1]) : this.size?.[1];
+        this._odWcLastH = Math.round(Number(this.size?.[1]) || 0);
+        recordPageHeight(this, currentPageId(this.properties), h);
+      }
+    } catch (_) {}
+    return r;
+  };
+  const prevDraw = node.onDrawForeground;
+  node.onDrawForeground = function () {
+    try {
+      if (!odWcPointerDown && !(Number(this._odWcTabProg) || 0)) {
+        const h = Math.round(Number(this.size?.[1]) || 0);
+        if (h && h !== this._odWcLastH) {
+          this._odWcLastH = h;
+          recordPageHeight(this, currentPageId(this.properties), h);
+        }
+      }
+    } catch (_) {}
+    return prevDraw?.apply(this, arguments);
+  };
+}
+
+function attachPanel(node) {
+  if (node._odWc) {
+    lockWidgetWidth(node._odWc.widget);
+    pinRootW(node, node._odWc);
+    return;
+  }
+  const p = makePanel();
+  p.h = readStoredPanelH(node);
+  p.stat = {};
+  p.countSeq = 0;
+  p.countTimer = 0;
+  p.statusEl = p.status;
+  node._odWc = p;
+
+  const widget = node.addDOMWidget("0daye_wcpanel", "wcpanel", p.root, {
+    serialize: false,
+    hideOnZoom: false,
+    getMinHeight: () => PANEL_MIN,
+  });
+  // 双引擎高度策略见文件头，与 history_panel.js 完全一致
+  let lastLayoutSize = null;
+  Object.defineProperty(widget, "computeLayoutSize", {
+    configurable: true,
+    get() {
+      if (!isVueNodes()) {
+        lastLayoutSize = () => ({ minHeight: p.h, maxHeight: p.h, minWidth: 1 });
+      } else {
+        lastLayoutSize = null;
+      }
+      return lastLayoutSize;
+    },
+    set() {},
+  });
+  Object.defineProperty(widget, "computeSize", {
+    configurable: true,
+    get() {
+      if (isVueNodes()) return (w) => [w ?? 1, p.h];
+      return undefined;
+    },
+    set() {},
+  });
+  applyPanelRootH(p);
+  p.widget = widget;
+  pinRootW(node, p);
+  lockWidgetWidth(widget);
+
+  const reflow = () => {
+    pinRootW(node, p);
+    const nw = Math.round(Number(node.size?.[0])) || 0;
+    if (nw >= 80 && widget.width !== nw) widget.width = nw;
+  };
+  installPanelResync(node, reflow);
+  if (!node._odWcWidthHook) {
+    node._odWcWidthHook = true;
+    const prevResize = node.onResize;
+    node.onResize = function () {
+      const r = prevResize?.apply(this, arguments);
+      try { reflow(); } catch (_) {}
+      return r;
+    };
+  }
+  attachResizeGrip(node, p);
+
+  // 按钮：刷新词库 / 重新统计 / 重置轮转 / 批量排队｜停止本批 / 仅停当前 / 清理上批 / 删同节点项
+  const bRefresh = makeBtn("刷新词库", "重新扫描所有词库根目录（默认目录 / 插件自带 / 自定义根）");
+  const bCount = makeBtn("重新统计", "重新统计结构组合数与本批条数");
+  const bReset = makeBtn("重置轮转", "清空本节点的顺序/轮转游标（顺序、逐行推进从第一行重来）");
+  const bQueue = makeBtn("批量排队", "按「全部(批量)」逐条排队执行（派发模式）");
+  const bStopAll = makeBtn("停止本批", "停止本批并清空剩余任务（只删本批）", true);
+  const bStopCur = makeBtn("仅停当前", "只中断当前正在执行的那一条（剩余保留）", true);
+  const bClean = makeBtn("清理上批", "清理上一次批次的剩余排队项（按批次 id 精确删除）", true);
+  const bSib = makeBtn("删同节点项", "手动列出并删除同节点、无批次标记的历史排队项", true);
+  for (const b of [bRefresh, bCount, bReset, bQueue, bStopAll, bStopCur, bClean, bSib]) {
+    b.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    p.btns.appendChild(b);
+  }
+  bRefresh.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) refreshDirs(node, true, false); });
+  bCount.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) scheduleCount(node, 0); });
+  bReset.addEventListener("click", (ev) => { ev.stopPropagation(); if (!p.busy) resetRotation(node, bReset); });
+  bQueue.addEventListener("click", (ev) => { ev.stopPropagation(); queueBatch(node, bQueue); });
+  bStopAll.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "remaining", bStopAll, "cur"); });
+  bStopCur.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "current", bStopCur, "cur"); });
+  bClean.addEventListener("click", (ev) => { ev.stopPropagation(); cancelBatch(node, "remaining", bClean, "last"); });
+  bSib.addEventListener("click", (ev) => { ev.stopPropagation(); cleanSiblings(node, bSib); });
+
+  renderStatus(node);
+}
+
+// 值变化 → 去抖重新统计（多行文本框没有稳定回调，仍靠按钮兜底）
+function hookWidgets(node) {
+  if (node._odWcHooked) return;
+  node._odWcHooked = true;
+  for (const nm of ["template", "wildcard_dir", "wildcard_file", "pick_mode",
+                    "batch_source", "max_tasks", "max_depth", "lora_mode", "lora_dir"]) {
+    const w = widgetOf(node, nm);
+    if (!w || w._odWcWrapped) continue;
+    w._odWcWrapped = true;
+    const orig = w.callback;
+    w.callback = function () {
+      const r = typeof orig === "function" ? orig.apply(this, arguments) : undefined;
+      try {
+        if (nm === "wildcard_dir") {
+          // 换目录会刷新文件清单（可能连带换掉 wildcard_file 的值）→ 之后再自动填模板
+          refreshFiles(node).then(() => {
+            if (applyAutoTemplate(node)) scheduleCount(node, 0);
+          });
+        }
+        if (nm === "wildcard_file") applyAutoTemplate(node);
+        scheduleCount(node);
+        renderStatus(node);
+        if (nm === "lora_dir") refreshLoraNames(node);
+      } catch (_) {}
+      return r;
+    };
+  }
+}
+
+// —— advanced 折叠标记兜底（与 history_panel.js 同因同解，勿删）——
+// 后端已声明 advanced=True，但新前端转换层对本插件部分节点会丢该标记；
+// options.advanced 对齐正常路径，_visibility.surfaces 是可见性判定实际消费的即时状态。
+// canvas 必须保持 'shown'（旧版点击命中共用该面），写 'advanced' 会导致「画得出但点不动」。
+const ADV_WIDGETS = [
+  "batch_source", "line_index", "state_key", "max_depth", "sequence_scope",
+  "lora_count_mode", "lora_count_min", "lora_count_max", "lora_weight_min",
+  "lora_weight_max", "lora_weights", "lora_weight_jitter", "lora_trigger_sep",
+  "lora_clip_weight", "lora_trigger_text", "lora_seed_offset", "dispatch_index",
+  "dispatch_mode", "auto_clean_stop", "auto_clean_error",
+];
+function applyAdvancedFallback(node) {
+  for (const nm of ADV_WIDGETS) {
+    const w = widgetOf(node, nm);
+    if (!w) continue;
+    if (node._odWcTabHidden?.has(w)) continue; // 分页隐藏优先，别把隐藏控件重新点亮
+    if (w.options) w.options.advanced = true;
+    const vis = w._visibility ?? w.visibility;
+    if (vis?.surfaces) {
+      vis.surfaces.canvas = "shown";
+      vis.surfaces.vueNode = "advanced";
+      vis.surfaces.panel = "advanced";
+    }
+  }
+}
+
+function nodeOf(id) {
+  try {
+    return app.graph?.getNodeById?.(id) ?? app.graph?._nodes_by_id?.[id] ?? null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function nodesOfType() {
+  const out = [];
+  for (const n of app.graph?._nodes ?? []) {
+    if (n?.comfyClass === NODE_NAME || n?.type === NODE_NAME) out.push(n);
+  }
+  return out;
+}
+
+// 执行被中断 / 报错：按 batch.id 精确清理本批剩余（默认开，可用高级开关关掉）
+async function autoCleanOnAbort(kind, detail) {
+  const flagName = kind === "error" ? "auto_clean_error" : "auto_clean_stop";
+  const pid = detail?.prompt_id;
+  for (const node of nodesOfType()) {
+    const st = node._odWc;
+    const info = st?.batch || node.properties?.[BATCH_PROP];
+    if (!info?.id) continue;
+    if (pid && Array.isArray(info.sent) && info.sent.length && !info.sent.includes(pid)) continue;
+    if (!wv(node, flagName, true)) continue;
+    try {
+      const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batch_id: info.id, action: "remaining", node: node.id }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (st) {
+        st.last = `${kind === "error" ? "出错" : "停止"}：已自动清理剩余 ${d?.removed ?? 0} 条`;
+        renderStatus(node);
+      }
+    } catch (_) {}
+  }
+}
+
+app.registerExtension({
+  name: "0DAYE.TextWildcardPanel",
+
+  setup() {
+    // 引擎现场切换（不刷新页面）：切到 Vue → 折叠态收缩；切回旧版 → 撑回全高
+    onEngineSwitch((vue) => {
+      for (const n of nodesOfType()) {
+        try {
+          if (n._odWc) applyPanelRootH(n._odWc);
+          try { n._odWcTabs?.replay?.(); } catch (_) {}
+          if (vue) collapseFit(n);
+          else n.expandToFitContent?.();
+        } catch (_) {}
+      }
+    });
+
+    // 执行完成：把后端 ui.report / picked 写进面板状态行
+    app.api?.addEventListener?.("executed", (e) => {
+      const d = e?.detail;
+      if (!d) return;
+      const node = nodeOf(d.node ?? d.display_node);
+      if (!node || (node.type !== NODE_NAME && node.comfyClass !== NODE_NAME)) return;
+      const st = node._odWc;
+      if (!st) return;
+      const pick = (v) => (Array.isArray(v) ? v[0] : v);
+      const report = pick(d.output?.report);
+      const picked = pick(d.output?.picked);
+      const m = /游标\s*(\d+)/.exec(String(report || ""));
+      if (m) st.cursor = Number(m[1]);
+      if (picked) st.last = String(picked);
+      if (report) st.report = String(report);
+      renderStatus(node);
+      scheduleCount(node, 300);
+    });
+
+    app.api?.addEventListener?.("execution_interrupted", (e) => autoCleanOnAbort("stop", e?.detail));
+    app.api?.addEventListener?.("execution_error", (e) => autoCleanOnAbort("error", e?.detail));
+  },
+
+  async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData.name !== NODE_NAME) return;
+
+    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    nodeType.prototype.onNodeCreated = function () {
+      const r = onNodeCreated?.apply(this, arguments);
+      autoAssignKey(this);
+      attachPanel(this);
+      if (!this._odWcTabs) createTabsWidget(this);
+      installGestureFlag();
+      installTabSizeHooks(this);
+      hookWidgets(this);
+      applyAdvancedFallback(this);
+      try { this._odWcTabs?.init?.(false); } catch (_) {}
+      // 新建节点：宽度固定成面板好读的 360，高度按控件自然值（含标签栏与面板）
+      try {
+        const sz = this.computeSize?.();
+        if (sz) this.setSize([Math.max(360, sz[0]), sz[1]]);
+      } catch (_) {}
+      installCollapseFit(this);
+      collapseFit(this);
+      this._odWcCreatePending = true;
+      setTimeout(() => {
+        if (this._odWcCreatePending) {
+          this._odWcCreatePending = false;
+          collapseFit(this);
+        }
+      }, 0);
+      setTimeout(() => refreshDirs(this, false, true), 0);
+      return r;
+    };
+
+    // LiteGraph.createNode 构造期 node.id 还是 -1 → 在 onAdded 补一次 key 分配与引擎刷新
+    const origOnAdded = nodeType.prototype.onAdded;
+    nodeType.prototype.onAdded = function () {
+      const ra = origOnAdded?.apply(this, arguments);
+      autoAssignKey(this);
+      if (this._odWc) applyPanelRootH(this._odWc);
+      try { if (!this._odWcTabs) createTabsWidget(this); } catch (_) {}
+      installGestureFlag();
+      installTabSizeHooks(this);
+      try { this._odWcTabs?.syncPanels?.(); } catch (_) {}
+      applyAdvancedFallback(this);
+      installCollapseFit(this);
+      return ra;
+    };
+
+    const origConfigure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function () {
+      this._odWcCreatePending = false;
+      const rc = origConfigure?.apply(this, arguments);
+      autoAssignKey(this);
+      if (this._odWc) {
+        this._odWc.h = readStoredPanelH(this);
+        applyPanelRootH(this._odWc);
+      }
+      try { if (!this._odWcTabs) createTabsWidget(this); } catch (_) {}
+      installGestureFlag();
+      installTabSizeHooks(this);
+      applyAdvancedFallback(this);
+      installCollapseFit(this);
+      hookWidgets(this);
+      renderStatus(this);
+      // 工作流加载：先按记录的页恢复可见性与该页高度（老工作流没有 odWcTab → 第一页）
+      try { this._odWcTabs?.init?.(true); } catch (_) {}
+      // configure 后控件值才就位：同步一次目录清单并统计
+      setTimeout(() => refreshDirs(this, false, true), 0);
+      return rc;
+    };
+
+    const origRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      try {
+        if (this._odWc) {
+          clearTimeout(this._odWc.countTimer);
+          this._odWc.countSeq++;
+        }
+      } catch (_) {}
+      return origRemoved?.apply(this, arguments);
+    };
+  },
+});

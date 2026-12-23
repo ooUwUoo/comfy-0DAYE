@@ -5,6 +5,55 @@
   "TextCacheWithHistory": {
     "display_name": "文本缓存"
   },
+  "TextWildcardProcessor": {
+    "display_name": "多功能文本通配符",
+    "inputs": {
+      "template": { "name": "提示词模板" },
+      "wildcard_dir": { "name": "词库目录" },
+      "wildcard_file": { "name": "词库文件" },
+      "pick_mode": { "name": "取值方式" },
+      "seed": { "name": "种子" },
+      "max_tasks": { "name": "最大任务数" },
+      "batch_source": { "name": "批量来源" },
+      "line_index": { "name": "固定序号" },
+      "state_key": { "name": "状态键" },
+      "max_depth": { "name": "展开深度" },
+      "sequence_scope": { "name": "顺序作用域" },
+      "lora_mode": { "name": "LoRA 模式" },
+      "lora_count": { "name": "LoRA 数量" },
+      "lora_count_mode": { "name": "数量模式" },
+      "lora_count_min": { "name": "最少个数" },
+      "lora_count_max": { "name": "最多个数" },
+      "lora_dir": { "name": "LoRA 目录" },
+      "lora_name": { "name": "LoRA 名称" },
+      "lora_weight_mode": { "name": "权重模式" },
+      "lora_weight": { "name": "权重" },
+      "lora_weight_min": { "name": "权重下限" },
+      "lora_weight_max": { "name": "权重上限" },
+      "lora_weights": { "name": "权重列表" },
+      "lora_weight_jitter": { "name": "权重抖动" },
+      "lora_trigger_switch": { "name": "拼接触发词" },
+      "lora_trigger_pos": { "name": "触发词位置" },
+      "lora_trigger_layout": { "name": "触发词排版" },
+      "lora_trigger_sep": { "name": "触发词分隔符" },
+      "lora_clip_weight": { "name": "CLIP 权重" },
+      "lora_trigger_text": { "name": "手动触发词" },
+      "trigger_text": { "name": "动态触发词" },
+      "lora_seed_offset": { "name": "LoRA 种子偏移" },
+      "dispatch_index": { "name": "派发序号" },
+      "dispatch_cursor": { "name": "派发起始游标" },
+      "dispatch_mode": { "name": "派发模式" },
+      "auto_clean_stop": { "name": "停止时清理" },
+      "auto_clean_error": { "name": "出错时清理" }
+    },
+    "outputs": {
+      "text": { "name": "提示词" },
+      "text_list": { "name": "提示词列表" },
+      "lora_list": { "name": "LoRA 列表" },
+      "lora_syntax": { "name": "LoRA 语法" },
+      "picked": { "name": "命中行" }
+    }
+  },
   "SaveImageMetadata": {
     "display_name": "保存图像元数据",
     "inputs": {

@@ -1,0 +1,158 @@
+# Text Wildcard Processor
+
+A prompt wildcard node: template + word lists + LoRA + batch dispatch in one node.
+Category: `0DAYE`; node id: `TextWildcardProcessor`.
+
+Word lists come **only from this plugin's own roots** (the default word-list dir, the plugin's shipped `wildcards/`, and every path you register in `wildcard_roots.txt`).
+**No third-party plugin directories are read any more** (impact pack's `wildcards/` and `impact-pack.ini` were removed entirely).
+
+## UI: three tabs
+
+A tab bar inside the node; each tab remembers its own height (saved with the workflow) so switching never jumps:
+
+| Tab | Contents |
+|---|---|
+| 词库与取值 (default) | template, word-list dir, word-list file, pick mode, seed (with generate control), max tasks; below it the status panel and the 8 buttons |
+| LoRA | LoRA mode, count and count mode, min/max count, LoRA dir, LoRA name, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger position/layout/separator, manual trigger words, dynamic trigger port, LoRA seed offset |
+| 高级与派发 | max depth, sequence scope, batch source, fixed line index, state key, CLIP weight, dispatch index, dispatch cursor, dispatch mode, clean-on-stop, clean-on-error |
+
+Widgets converted into input sockets stay visible on every tab (otherwise the link endpoint would vanish); hidden widgets keep their values and serialize normally.
+Hover a tab to see what it holds.
+
+## Syntax
+
+| Form | Meaning |
+|---|---|
+| `{a|b|c}` | Random branch (one per expansion) |
+| `{2::a|1::b}` | Weighted branch (weights affect random probability only, not counting) |
+| `{2$$a|b|c}` | Multi-select: draw 2 distinct items, joined with `, ` |
+| `{2$$ and $$a|b|c}` | Multi-select with a custom separator |
+| `{1-3$$a|b|c}` | Multi-select: draw a random 1–3 items |
+| `{1-100}` | Numeric range (inclusive, step 1, integer output) |
+| `{1.0-2.0:0.1}` | Numeric range (step 0.1, printed with the step's decimals) |
+| `__key__` | Reference a wildcard file, pick one line |
+| `3#__key__` | Draw 3 distinct lines (`P(n,3)` permutations) |
+| `__*/name__` | The wildcard named `name` under any subdirectory |
+| `__*pat*__` | fnmatch-style match against file names / relative paths |
+
+Wildcard file rules:
+
+- One entry per line; blank lines skipped; lines starting with `#` are comments.
+- Per-line weight: `2.0::text` (higher = picked more often).
+- Lines may reference other wildcards / branches / ranges; expansion is recursive.
+- Encodings are tried in order `utf-8-sig → utf-8 → GBK → latin-1` (BOM detected; Chinese ANSI lists no longer turn into mojibake). If a list is not UTF-8 the status line and the run report both warn "N 个词库按 GBK/latin-1 解码" — re-save the file as UTF-8 if the text looks garbled.
+- A file that exists but only holds blank/comment lines reports "词库无有效行", while a genuinely missing file reports "缺词库". Line/combination counts never double when the same directory is picked up by several roots (duplicate roots are skipped by real path).
+- Escape with `\{ \} \| \: \$ \# \_ \\` (e.g. `\{a\|b\}` yields the literal `{a|b}`).
+- Nested braces (`{a|{b|c}}`) are not supported and are kept as plain text.
+
+## Word list roots
+
+Scanned automatically (the `wildcard_dir` dropdown lists root label + every subdirectory):
+
+1. `ComfyUI/user/0DAYE/wildcards` (created on demand) — put your own lists here; survives plugin updates.
+2. `wildcards/` inside the plugin folder (shipped with the plugin and created on demand; `example/示例词库.txt` shows the syntax).
+3. `ComfyUI/user/0DAYE/wildcard_roots.txt` — the **recommended** way to add roots: one path per line, `#` starts a comment, blank lines ignored, optional `label | path` (spaces around the pipe are fine). Absolute paths, UNC paths, `%ENV%` and paths relative to the ComfyUI root are supported. A commented `wildcard_roots.example.txt` template is generated on first run — copy it and drop the `#`.
+4. `ComfyUI/user/0DAYE/wildcard_roots.json` — **legacy compatibility only** (JSON array or `{"roots": [...]}`, items `"path"` or `{"label","path"}`); when both exist they are merged with **txt first**.
+**Third-party plugins are no longer scanned**: impact pack's `wildcards/` folder and the `custom_wildcards` entry in `impact-pack.ini` are ignored. To keep using those lists, register their paths in `wildcard_roots.txt` (e.g. `通配符 | E:\通配符`).
+### Which directories show up
+
+- **Group name = real folder name**: `E:\通配符` shows as `通配符`; both `user/0DAYE/wildcards` and the plugin's own folder show as `wildcards`. A label is used only when you write `label | path` in `wildcard_roots.txt`. No extra `个人词库/…` wrapper is ever inserted.
+- **A root needs at least one real list file** (`.txt` / `.wildcard`). These do **not** count: an empty folder, folders that merely contain other empty folders, explanatory files such as `README.txt`, and the plugin's shipped `example/示例词库.txt`. So by default the plugin's `wildcards/` (README + example only) is hidden; drop your own `.txt` there — or add a list inside `example/` — and it appears immediately.
+- The default word-list dir follows the same rule, so empty placeholders never push your own paths down.
+- Duplicate labels get a suffix (`Impact2`); the same physical directory keeps only its first label.
+- Roots that are configured but **currently missing** (typo, deleted folder, unplugged drive) show up in the `missing` field of `/wildcard/dirs` and the panel status line warns "词库根不存在：…" — nothing crashes and execution is unaffected; each `missing` item carries `source` (`txt` / `json`).
+
+The index has a 2-second TTL; press **刷新词库** on the panel to rescan immediately. Key matching order: full relative path → file stem → path suffix, compared ASCII-lowercased with spaces turned into hyphens (`Char Roles/My File.txt` → `char-roles/my-file`).
+
+A root that has subdirectories is listed as **`root/（整个目录）`** plus its subdirectories: the tree dropdown groups values by `/`, so also listing the bare root would show a group header and a same-named leaf (looks duplicated).
+
+### Legacy keys from older workflows
+
+- `用户/…`, `插件/…`, `个人词库/…`, `内置词库/…` are mapped onto the current root names (the real folder names) and keep resolving.
+- `Impact/…` (including `Impact/（整个目录）`): impact directories are no longer read, but the node strips `Impact/` and looks for a directory with the **same relative path** inside the remaining roots (`Impact/samples` → `samples` under one of your roots); if that fails it retries by list file name. On a hit it resolves normally and the status line / report states "原 Impact 词库已不再读取；已按相对路径（或文件名）在现有词库根里找到：…". With no hit you get an explicit "register it in wildcard_roots.txt" hint instead of a silent empty string.
+- If you named one of your own roots `Impact`, it resolves as a normal root and no hint is emitted.
+
+**Picking a 词库文件 auto-fills the template with `__file__`**: only when the template is empty or still holds the previous auto-filled reference; anything you typed yourself is never touched. Switching back to 「（整个目录）」 just removes that auto-filled reference.
+
+## Pick modes
+
+| Mode | Behaviour |
+|---|---|
+| 随机 (random) | Seeded random; the seed has `control_after_generate` so it changes per run |
+| 顺序 (sequential) | Takes the next line; the cursor is persisted in `user/0DAYE/wildcard_state.json` and wraps |
+| 固定 (fixed) | Always line `line_index` (1-based, wraps when out of range) |
+| 全部(批量) (batch) | Emits a whole batch: `按行` = one per reference line, `按组合` = one per structural combination; capped by `max_tasks` |
+| 逐行推进 (line advance) | One item per queue run, cursor +1 and persisted — resumes after a ComfyUI restart |
+
+When the **template is empty** and a `词库目录` is selected, the node references the selected library directly (same as writing `__file__`): `全部(批量)` runs every line, `顺序` advances the cursor line by line, `固定` takes line `line_index`. With a non-empty template nothing changes (you still need `__file__`; a template with text but no reference yields 1 item, and the panel warns about it).
+
+`sequence_scope` narrows what "sequential" means:
+
+- `仅词库行` (default): only word-list lines advance; `{a|b}` branches stay seeded-random.
+- `整句模板`: branches and numeric ranges in the template advance too.
+
+Cursors are keyed by node (`state_key`) plus wildcard, so multiple wildcards advance independently.
+
+## Batches and dispatch
+
+- Batch results are exposed through `text_list` (list output) so downstream nodes run once per item; `text` is the first item.
+- `max_tasks` caps a single run (1–1000, default 100); the overflow is dropped and reported in the status line.
+- Panel **批量排队** = dispatch mode: the frontend POSTs `/prompt` once per item with its own `prompt_id`, `extra_data.0daye_batch`, and a rewritten `dispatch_index` / `dispatch_cursor`. Queueing pins the **current cursor into `dispatch_cursor`**, so the batch no longer shifts even if another run advances the cursor meanwhile (the "起 N" in the report is that pinned value).
+- While queueing, all eight buttons are disabled to prevent double queueing or accidental clearing, and queueing forces a fresh count first — if the batch size cannot be obtained it aborts instead of silently queueing a single item.
+- Each queued prompt gets its own seed following the `生成控制` widget: `randomize` uses one random base per batch and increments per item (60 distinct seeds), writing the base back to the seed widget; `increment/decrement` shift along; `fixed` keeps a single seed for the whole batch. ComfyUI's native Queue button keeps using the frontend's own randomization.
+- **停止本批** clears the remaining items of this batch; **仅停当前** interrupts only the running one; **清理上批** only touches an *older* batch and tells you to use 停止本批 when it points at the current one. All three delete strictly by batch id and never call `wipe_queue`.
+- On interrupt / error the remaining items are cleaned automatically (advanced toggles `auto_clean_stop` / `auto_clean_error`).
+- **删同节点项** lists and deletes same-node legacy queue items that carry no batch tag (read-only list + confirmation + server-side whitelist; ids outside it are ignored and reported).
+- **重置轮转** clears only this node (`state_key`); with `state_key=-1` you get an extra confirmation and the backend additionally requires an explicit `all=true` before wiping every node's cursors.
+- ⚠ **全部(批量) without dispatch** produces all N items inside **one execution**: you get N images, but 保存图像元数据 can only resolve the **first** prompt (the backend records just the first result of the run). Use **批量排队** when you need per-image metadata — every item runs separately and records its own. The panel status line warns about this too.
+- Duplicate state keys are reported **read-only**: if another wildcard node in the same graph uses the same `state_key`, the status line shows "状态键 N 与节点 #M 重复" because both nodes share one cursor (intentional sharing is still allowed and never blocked).
+
+## LoRA
+
+| Widget | Meaning |
+|---|---|
+| `lora_mode` | off / fixed (`lora_name`) / random from folder (`lora_count` per item) / batched from folder (same set for the whole batch) / rotating cursor (persisted) |
+| `lora_count` | Items per task (1–10, without replacement); `lora_count_mode=范围随机` picks between min and max |
+| `lora_dir` | Subdirectory under `models/loras` (includes its subdirectories) |
+| `lora_weight_mode` | fixed / random range / weight list (cycled) |
+| `lora_weight` | Default 1.0, range 0–2, step 0.05 |
+| `lora_weight_jitter` | Adds ±value to the final weight (0 = off) |
+| `lora_clip_weight` | `<0` writes one weight; `≥0` writes `<lora:name:w:clip>` |
+| Trigger words | Read from `<lora name>.trigger.txt` / `<lora name>.txt`, merged with the manual `lora_trigger_text` and the `trigger_text` port, deduplicated, then prepended (or appended) — one line or one line per LoRA |
+
+Tags look like `<lora:anime/a:1.0>`; `lora_list` holds one tag string per task, `lora_syntax` the first one.
+
+## Outputs
+
+| Output | Meaning |
+|---|---|
+| `text` | First final prompt (with LoRA tag and trigger words) |
+| `text_list` | Every prompt in the batch (list output) |
+| `lora_list` | LoRA tag string per task (list output) |
+| `lora_syntax` | LoRA tag string of the first task |
+| `picked` | Summary of the word-list lines actually picked |
+
+## Panel
+
+The in-node panel shows: wildcard dir/file, line count, file count, structural combination count (not deduplicated), batch size, cursor, LoRA mode and the last picked line.
+Buttons: 刷新词库 / 重新统计 / 重置轮转 / 批量排队 / 停止本批 / 仅停当前 / 清理上批 / 删同节点项.
+
+Counting is debounced (500 ms) with a 600 ms timeout: timeouts fall back to `>1e6` with a retry hint. Counts are exact up to 1,000,000, show `>1e6` above that, and report "无法精确统计" when the lists contain reference cycles.
+
+## State and files
+
+- `ComfyUI/user/0DAYE/wildcard_state.json`, shaped `{"seq":{},"lora_seq":{},"last":{},"batch":{}}`, written atomically (tmp + `os.replace`).
+- Cursor maps are LRU-capped (512 cursors, 64 `last` entries) so the file cannot grow forever.
+- With `state_key=-1` (default) the frontend writes the node id into the widget, isolating each node's cursor; copy-pasted nodes inherit the original number (shared cursor) — change the number to separate them.
+
+## FAQ
+
+- **Combination count shows `>1e6`**: the template is simply huge; counting is display-only and does not affect execution.
+- **List edits are not picked up**: press **刷新词库**; the index TTL is 2 s and file contents invalidate on `mtime+size`.
+- **Sequential mode seems stuck**: check whether several nodes share the same `state_key`, or press **重置轮转**.
+- **Want to change the template after queueing a batch**: press **停止本批** to clear the remaining items, then queue again.
+- **Chinese list shows mojibake**: the panel warns "N 个词库按 GBK/latin-1 解码"; re-save the file as UTF-8 and press **刷新词库**.
+- **Report says "词库无有效行"**: the file was found but only contains blank / `#` comment lines.
+- **Sequential order jumps after copy/paste**: a duplicated node automatically rewrites `state_key` to its own new node id (recorded in `properties.odWcStateKey`), so two nodes never share one cursor. If you *manually* set both nodes to the same `state_key`, they do share it — that is intentional and not blocked.
+- **Cursor suddenly reset**: a corrupt `wildcard_state.json` is backed up to `wildcard_state.json.corrupt-<timestamp>` at startup, recreated empty, and a warning is printed in the backend log — the backup still holds the old cursors.
+- **Report shows "派发序号 N 越界"**: the batch size shrank after queueing (e.g. `max_tasks` changed); that item falls back to the last entry and says so instead of silently emitting the first one.

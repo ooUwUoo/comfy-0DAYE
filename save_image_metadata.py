@@ -169,6 +169,25 @@ def _resolve_text(prompt, node_id, hop=0):
             return hist
         v = inputs.get("override_text")
         return v if isinstance(v, str) else ""
+    if node.get("class_type") == "TextWildcardProcessor":
+        # 本插件的通配符节点：最终提示词是运行时生成的（模板+词库+LoRA 标签），
+        # 静态读 template 只会拿到 `{a|b}`/`__词库__` 原文，必须读后端本轮写下的 last 文本。
+        # state_key 前端通常已自动写成节点编号；仍是 -1 时用本节点 id 兜底。
+        try:
+            skey = int(inputs.get("state_key", -1))
+        except (TypeError, ValueError):
+            skey = -1
+        if skey < 0:
+            try:
+                skey = int(node_id)
+            except (TypeError, ValueError):
+                skey = 0
+        try:
+            from .wildcard_engine import last_text
+            txt = last_text(skey)
+        except Exception:
+            txt = ""
+        return txt or ""
     if node.get("class_type") == "ConditioningZeroOut":
         # 负面被清零节点：条件为空，文本应为空串而不是继续追上游
         return ""
@@ -191,6 +210,10 @@ def _resolve_text(prompt, node_id, hop=0):
         v = inputs.get(k)
         if _is_link(v, prompt):
             t = prompt.get(str(v[0]))
+            if isinstance(t, dict) and t.get("class_type") == "TextWildcardProcessor":
+                r = _resolve_text(prompt, str(v[0]), hop + 1)
+                if r:
+                    return r
             if isinstance(t, dict) and t.get("class_type") == "TextCacheWithHistory":
                 t_inputs = t.get("inputs", {})
                 # 同主分支：历史最新条=同遍最终输出（含 v4 触发词前缀），优先；空再退回静态 override

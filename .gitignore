@@ -4,3 +4,17 @@ __pycache__/
 AGENTS.md
 发布指南.txt
 .trae/
+
+# 词库目录：保留目录结构与说明/示例，忽略用户自己放的私人词库
+wildcards/**
+!wildcards/README.txt
+!wildcards/example/
+!wildcards/example/**
+
+# 用户配置/状态文件正常只在 ComfyUI/user/0DAYE/ 下；下面几条是防御性规则，
+# 万一被误放进仓库（根目录或插件目录）也不会被提交
+wildcard_roots.json
+wildcard_roots.txt
+wildcard_roots*.example.*
+wildcard_state.json
+*.corrupt-*
