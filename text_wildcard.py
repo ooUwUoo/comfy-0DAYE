@@ -201,6 +201,8 @@ class TextWildcardProcessor(io.ComfyNode):
                     default=LORA_ALL,
                     tooltip=(
                         "LoRA 目录（models/loras 下的子目录，含更深层），默认「（全部）」。\n"
+                        "由「选择 LoRA」树形下拉在目录随机 / 目录批量 / 目录轮转 模式下点目录写入，"
+                        "所以本控件在 LoRA 页已隐藏（值照常生效）。\n"
                         "注意：只限制随机 / 批量 / 轮转的候选范围，固定模式与自定义列表模式都不看它；"
                         "换目录会刷新「LoRA 名称」清单，但不会清掉已经选好的名字。"
                     ),
@@ -211,6 +213,7 @@ class TextWildcardProcessor(io.ComfyNode):
                     default="",
                     tooltip=(
                         "固定模式要挂的 LoRA（留空=不挂）。\n"
+                        "由「选择 LoRA」树形下拉在固定模式点文件写入，所以本控件在 LoRA 页已隐藏（值照常生效）。\n"
                         "注意：只在 LoRA 模式=固定 时生效（自定义列表模式改用下面的列表，不看这里）；"
                         "清单来自当前「LoRA 目录」，换目录后已选名字如果不在新清单里，执行时按原名去找。"
                     ),
@@ -393,18 +396,24 @@ class TextWildcardProcessor(io.ComfyNode):
                         "注意：同上，只针对本批；想保留现场排查就关掉它。"
                     ),
                 ),
-                # 自定义 LoRA 列表（LoRA 模式=自定义列表 时生效）：
-                # lora_add 是录入用下拉（点一项就把名字追加进 lora_custom），执行时完全不用它。
+                # 一个共用的选择下拉（目录树）：按当前 lora_mode 决定点目录/点文件分别写哪个值，
+                # 所以它同时替代了旧的「添加到列表」，取代了「LoRA 目录 / LoRA 名称」的手动选择。
                 io.Combo.Input(
-                    "lora_add",
-                    options=list(lora_list),
+                    "lora_pick",
+                    options=[""],
                     default="",
                     tooltip=(
-                        "添加到列表：选项与「LoRA 名称」同源（models/loras 下的全部 LoRA，含子目录）。\n"
-                        "点一项就把它的相对路径按原写法追加到「自定义 LoRA 列表」，"
-                        "可连续点选，选完自动跳回空；已经在列表里的会跳过并提示（在文本框里删掉后可再加）。\n"
-                        "注意：它只是往文本框里写一行，本身不参与执行；"
-                        "只在 LoRA 模式=自定义列表 时显示。"
+                        "选择 LoRA（目录树，和「添加通配符」一样的树形下拉；选项是相对 models/loras 的路径，"
+                        "带子目录、保留扩展名）。点目录（带「/（整个目录）」后缀的叶子）和点文件，"
+                        "行为随上面的「LoRA 模式」变化：\n"
+                        "• 自定义列表：点文件 → 追加进「自定义 LoRA 列表」（可连点，选完自动跳回空；"
+                        "已在列表里的跳过并提示）；点目录 → 不追加，提示选具体文件。\n"
+                        "• 固定：点文件 → 写入「LoRA 名称」；点目录 → 提示选具体文件。\n"
+                        "• 目录随机 / 目录批量 / 目录轮转：点目录 → 写入「LoRA 目录」并刷新候选；"
+                        "点文件 → 取它所在的目录写入「LoRA 目录」并提示（根目录下的文件 =（全部））。\n"
+                        "• 不使用：只提示当前模式不挂 LoRA。\n"
+                        "注意：它只是编辑入口，值都写回「LoRA 目录 / LoRA 名称 / 自定义 LoRA 列表」"
+                        "（前两个已隐藏，引擎仍从那里读）。"
                     ),
                 ),
                 io.String.Input(
@@ -471,7 +480,7 @@ class TextWildcardProcessor(io.ComfyNode):
                 line_index=1, state_key=-1, max_depth=64, sequence_scope="仅词库行",
                 lora_mode="不使用", lora_count=1, lora_count_mode="固定",
                 lora_count_min=1, lora_count_max=1, lora_dir=LORA_ALL, lora_name="",
-                lora_custom="", lora_add="",
+                lora_custom="", lora_pick="",
                 lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
                 lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
                 lora_trigger_switch=True,

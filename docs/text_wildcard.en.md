@@ -14,7 +14,7 @@ A tab bar inside the node; each tab remembers its own height (saved with the wor
 |---|---|
 | 词库与取值 (default) | template, add-wildcard tree, pick mode, seed (with generate control), max tasks; below it the status panel and 11 buttons (8 in the main row + a pause/resume/abandon row) |
 | 高级与派发 | max depth, sequence scope, batch source, fixed line index, state key, CLIP weight, dispatch index, dispatch cursor, dispatch mode, clean-on-stop, clean-on-error |
-| LoRA | LoRA mode, count and count mode, min/max count, LoRA dir, LoRA name, add-to-list dropdown, custom LoRA list, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger layout/separator, dynamic trigger port, LoRA seed offset |
+| LoRA | LoRA mode, count and count mode, min/max count, pick LoRA (tree), custom LoRA list, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger layout/separator, dynamic trigger port, LoRA seed offset |
 
 Widgets converted into input sockets stay visible on every tab (otherwise the link endpoint would vanish); hidden widgets keep their values and serialize normally.
 Hover a tab to see what it holds.
@@ -117,8 +117,8 @@ Cursors are keyed by node (`state_key`) plus wildcard, so multiple wildcards adv
 | `lora_mode` | off / fixed (`lora_name`) / random from folder (`lora_count` per item) / batched from folder (same set for the whole batch) / rotating cursor (persisted) / custom list (only what `lora_custom` holds) |
 | `lora_count` | Items per task (1–10, without replacement); `lora_count_mode=范围随机` picks between min and max |
 | `lora_dir` | Subdirectory under `models/loras` (includes its subdirectories); unused by fixed and custom-list modes |
-| `lora_add` | Shown only when `lora_mode=自定义列表`; same options as `lora_name` (subdirectories included). Picking one appends it to `lora_custom`, duplicates are skipped with a notice, and the dropdown resets to empty |
-| `lora_custom` | One entry per line (or comma separated): `name` or `name:weight`. Names are paths relative to `models/loras`, extension kept (`anime/a.safetensors`) — exactly the form `lora_add` appends. Fixed count = first N in order, random range = N distinct picks; an explicit `:weight` overrides the weight mode; an empty list attaches nothing, and names missing from the LoRA index are reported instead of silently attached |
+| `lora_pick` | One shared tree dropdown (directories fold on `/`, `dir/（整个目录）` are directory leaves, everything else is a file). Behaviour follows `lora_mode`: **自定义列表** file → appended to `lora_custom` (repeatable, resets to empty, duplicates skipped with a notice), directory → notice only; **固定** file → written to `lora_name`, directory → notice only; **目录随机 / 目录批量 / 目录轮转** directory → written to `lora_dir` and options refreshed, file → its parent directory is written instead (files at the root =（全部）) with a notice; **不使用** notice only. It is only an editor: values go back to `lora_dir` / `lora_name` / `lora_custom` (the first two are hidden on the LoRA page but still submitted) |
+| `lora_custom` | One entry per line (or comma separated): `name` or `name:weight`. Names are paths relative to `models/loras`, extension kept (`anime/a.safetensors`) — exactly the form `lora_pick` appends. Fixed count = first N in order, random range = N distinct picks; an explicit `:weight` overrides the weight mode; an empty list attaches nothing, and names missing from the LoRA index are reported instead of silently attached |
 | `lora_weight_mode` | fixed / random range / weight list (cycled) |
 | `lora_weight` | Default 1.0, range 0–2, step 0.05 |
 | `lora_weight_jitter` | Adds ±value to the final weight (0 = off) |

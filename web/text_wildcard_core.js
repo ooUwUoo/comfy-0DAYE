@@ -182,11 +182,74 @@ export function appendCustomLora(text, name, sep = ", ") {
   return { text: next, added: true, reason: "", name: nm };
 }
 
-// 「添加到列表」下拉是否显示：只在 LoRA 模式=自定义列表 时有实际意义。
-// 归一后比较（数字下标/全角括号/旧写法都能认），认不出按「不使用」→ 隐藏。
-export function showLoraAdd(loraMode) {
-  return normalizeComboValue(loraMode, LORA_MODES, "不使用") === LORA_MODE_CUSTOM;
+// —— LoRA 共用一个树形下拉（替代旧的「LoRA 目录 / LoRA 名称 / 添加到列表」三个控件）——
+// 选项 = 空占位 + 每个目录一个 `<目录>/（整个目录）` 叶子 + 每个文件（原名原样）。
+// 目录集合从文件清单里反推（只看 `/` 之前的层级），不用后端再开接口。
+export function buildLoraPickOptions({ names = [], wholeDir = "（整个目录）" } = {}) {
+  const out = [""];
+  const dirs = new Set();
+  const files = [];
+  for (const raw of Array.isArray(names) ? names : []) {
+    const s = String(raw == null ? "" : raw).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!s) continue;
+    files.push(s);
+    const parts = s.split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+  }
+  for (const d of Array.from(dirs).sort()) out.push(`${d}/${wholeDir}`);
+  for (const f of files) out.push(f);
+  return out;
 }
+
+// 点选一项 → 该干什么（纯逻辑，前端只负责把结果写回控件）。
+// 返回 { kind, dir, file, notice }：
+//   kind="append"  追加到 lora_custom（自定义列表）
+//   kind="name"    写入 lora_name（固定）
+//   kind="dir"     写入 lora_dir（目录随机/批量/轮转；点文件时取它所在目录）
+//   kind="notice"  什么都不写，只提示（notice 非空）
+//   kind="ignore"  空值/认不出的值
+// 目录模式下「点文件→取其父目录」而不是「拒绝」：目录模式本来就只认目录，点文件时
+// 用户显然是想用这个文件所在的目录，直接写进去能省一步、也不会出现「点了没反应」。
+export function decideLoraPick({ loraMode, value, wholeDir = "（整个目录）", allDir = "（全部）" } = {}) {
+  const raw = String(value == null ? "" : value).replace(/\\/g, "/").trim();
+  if (!raw) return { kind: "ignore", dir: "", file: "", notice: "" };
+  const suffix = "/" + wholeDir;
+  const isDir = raw.endsWith(suffix);
+  const path = isDir ? raw.slice(0, -suffix.length) : raw.replace(/^\/+/, "");
+  const mode = normalizeComboValue(loraMode, LORA_MODES, "不使用");
+  if (!path) return { kind: "ignore", dir: "", file: "", notice: "" };
+  if (mode === LORA_MODE_CUSTOM) {
+    return isDir
+      ? { kind: "notice", dir: path, file: "", notice: "自定义列表请选具体文件（点目录不会追加）" }
+      : { kind: "append", dir: "", file: path, notice: "" };
+  }
+  if (mode === "固定") {
+    return isDir
+      ? { kind: "notice", dir: path, file: "", notice: "固定模式请选具体文件（点目录不会写入）" }
+      : { kind: "name", dir: "", file: path, notice: "" };
+  }
+  if (mode === "目录随机" || mode === "目录批量" || mode === "目录轮转") {
+    if (isDir) return { kind: "dir", dir: path, file: "", notice: "" };
+    const i = path.lastIndexOf("/");
+    const dir = i > 0 ? path.slice(0, i) : allDir;
+    return { kind: "dir", dir, file: path, notice: `已改用该文件所在目录：${dir}` };
+  }
+  return { kind: "notice", dir: "", file: "", notice: "当前 LoRA 模式=不使用，点选不会生效" };
+}
+
+// 切到某个 LoRA 模式后，这个下拉「点目录 / 点文件」分别会发生什么（给状态行/提示用）
+export function loraPickHint(loraMode) {
+  const mode = normalizeComboValue(loraMode, LORA_MODES, "不使用");
+  if (mode === LORA_MODE_CUSTOM) return "自定义列表：点文件追加进列表，点目录只提示";
+  if (mode === "固定") return "固定：点文件写入 LoRA 名称，点目录只提示";
+  if (mode === "目录随机" || mode === "目录批量" || mode === "目录轮转") {
+    return `${mode}：点目录写入 LoRA 目录，点文件取它所在目录`;
+  }
+  return "不使用：选择下拉暂不生效";
+}
+
+// 这些控件是「内部值」：由 lora_pick 树形下拉写入，LoRA 页不再直接展示（值照常提交给引擎）。
+export const HIDDEN_WIDGETS = ["lora_dir", "lora_name"];
 
 // 批次暂停相关：进度文案 / 按钮可用矩阵 / 三处确认文案（纯逻辑，Node 可直接测）
 export function fmtClock(ts) {
@@ -326,7 +389,7 @@ export const PAGES = [
   { id: "adv", label: "高级与派发",
     title: "第二页：递归深度、顺序作用域、批量来源、固定行号、状态键、CLIP 权重、派发序号与自动清理" },
   { id: "lora", label: "LoRA",
-    title: "第三页：LoRA 选择（目录/名称）、数量、权重模式与抖动、触发词拼接" },
+    title: "第三页：选择 LoRA（目录树，点目录/点文件按模式分别写入）、数量、权重模式与抖动、触发词拼接" },
 ];
 
 // 页 → 控件名。必须覆盖 schema 的**全部**输入（漏掉的控件会一直显示、页与页之间就乱了）；
@@ -335,7 +398,8 @@ export const PAGE_WIDGETS = {
   main: ["template", "add_wildcard", "pick_mode", "seed",
          "control_after_generate", "max_tasks"],
   lora: ["lora_mode", "lora_count", "lora_count_mode", "lora_count_min", "lora_count_max",
-         "lora_dir", "lora_name", "lora_custom", "lora_add", "lora_weight_mode",
+         "lora_pick", "lora_custom",
+         "lora_dir", "lora_name", "lora_weight_mode",
          "lora_weight", "lora_weight_min", "lora_weight_max", "lora_weights",
          "lora_weight_jitter", "lora_trigger_switch",
          "lora_trigger_layout", "lora_trigger_sep",

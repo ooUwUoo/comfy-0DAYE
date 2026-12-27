@@ -24,7 +24,8 @@ import {
   PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
   mergeOptions, PICK_MODES, DEFAULT_PICK_MODE, normalizeComboValue, guardText, maxTasksIdleText,
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
-  appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora, showLoraAdd,
+  appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora,
+  buildLoraPickOptions, decideLoraPick, loraPickHint, HIDDEN_WIDGETS,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
@@ -451,46 +452,75 @@ async function resolvePreview(node) {
 
 async function refreshLoraNames(node) {
   const dir = wv(node, "lora_dir", "（全部）");
-  const q = dir === "（全部）" ? "" : dir;
   try {
-    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/lora_names?dir=${encodeURIComponent(q)}`);
+    // 一次拿全量清单：树形下拉要用全部（目录由前端按 `/` 反推），
+    // 隐藏的 lora_name 候选再按当前目录前缀本地过滤（与 lora_names_in 的前缀规则一致）。
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/lora_names?dir=");
     if (!r.ok) return;
     const d = await r.json();
     if (!Array.isArray(d?.names)) return;
-    setWidgetOptions(node, "lora_name", d.names);
-    // 「添加到列表」与「LoRA 名称」同源（前端点选录入，清空占位放最前）
-    setWidgetOptions(node, "lora_add", [""].concat(d.names));
+    const all = d.names.filter((x) => x);
+    setWidgetOptions(node, "lora_pick",
+      buildLoraPickOptions({ names: all, wholeDir: WHOLE_DIR }));
+    const pref = (!dir || dir === "（全部）") ? "" : dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+    const names = pref
+      ? [""].concat(all.filter((n) => n.replace(/\\/g, "/").startsWith(pref)))
+      : [""].concat(all);
+    setWidgetOptions(node, "lora_name", names);
   } catch (_) {}
 }
 
-// 下拉点选 → 追加到「自定义 LoRA 列表」；重复项跳过并提示，追加后下拉复位到空便于连续点选
-function addCustomLora(node) {
+// 树形下拉点选：按当前 LoRA 模式决定写 lora_custom / lora_name / lora_dir，写完复位成空
+function pickLora(node) {
   const st = node._odWc;
-  if (st?.addingLora) return;
-  const v = wv(node, "lora_add", "");
+  const v = wv(node, "lora_pick", "");
   if (!v) return;
-  if (st) st.addingLora = true;
-  try {
-    const res = appendCustomLora(wv(node, "lora_custom", ""), v);
+  const act = decideLoraPick({ loraMode: wv(node, "lora_mode", "不使用"), value: v, wholeDir: WHOLE_DIR });
+  const reset = () => {
+    setWidgetValue(node, "lora_pick", "");
+    const w = widgetOf(node, "lora_pick");
+    // 选项重铺成新数组：双引擎下拉都靠它回到空占位，才能连续点选
+    if (w?.options) w.options.values = (Array.isArray(w.options.values) ? w.options.values : [""]).slice();
+  };
+  if (act.kind === "append") {
+    const res = appendCustomLora(wv(node, "lora_custom", ""), act.file);
     if (res.added) {
       setWidgetValue(node, "lora_custom", res.text);
       if (st) st.last = `已添加到自定义列表：${res.name}`;
       renderStatus(node);
     } else if (res.reason === "dup") {
-      // LoRA 页看不到状态面板 → 走 toast；跳到第一页时才在状态行留痕
-      if (st) st.last = `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`;
-      toastMsg(node, `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`, "warn");
+      const msg = `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`;
+      if (st) st.last = msg;
+      toastMsg(node, msg, "warn");
       renderStatus(node);
     }
-    // 复位到空占位：写值 + 重铺选项（新数组）保证双引擎下拉都回到空
-    setWidgetValue(node, "lora_add", "");
-    const w = widgetOf(node, "lora_add");
-    if (w?.options) {
-      w.options.values = (Array.isArray(w.options.values) ? w.options.values : [""]).slice();
-    }
-  } finally {
-    if (st) st.addingLora = false;
+    reset();
+    return;
   }
+  if (act.kind === "name") {
+    setWidgetValue(node, "lora_name", act.file);
+    if (st) st.last = `已写入 LoRA 名称：${act.file}`;
+    toastMsg(node, `LoRA 名称 = ${act.file}`, "info");
+    renderStatus(node);
+    reset();
+    return;
+  }
+  if (act.kind === "dir") {
+    setWidgetValue(node, "lora_dir", act.dir || "（全部）");
+    if (st) st.last = act.notice || `已写入 LoRA 目录：${act.dir}`;
+    if (act.notice) toastMsg(node, act.notice, "info");
+    renderStatus(node);
+    refreshLoraNames(node);
+    reset();
+    return;
+  }
+  if (act.kind === "notice" && act.notice) {
+    // 只提示、不写值：点目录在固定/自定义列表下没有意义，明确告诉用户下一步该点什么
+    if (st) st.last = act.notice;
+    toastMsg(node, act.notice, "warn");
+    renderStatus(node);
+  }
+  reset();
 }
 
 async function resetRotation(node, btn) {
@@ -969,15 +999,14 @@ function applyTabPage(node, page) {
   node.properties = node.properties || {};
   node.properties[TAB_PROP] = tab;
   node._odWcTabHidden = node._odWcTabHidden || new Set();
-  // 「添加到列表」只在 LoRA 模式=自定义列表 时有意义 → 其它模式隐藏（不置灰：
-  // 置灰要动前端未公开的 widget.disabled，两套引擎表现不一致；隐藏复用已验证的 surfaces 双写）
-  const showAdd = showLoraAdd(wv(node, "lora_mode", "不使用"));
+  // 「选择 LoRA」树形下拉按钮的行为随 lora_mode 变化（自定义列表/固定/目录类/不使用），
+  // 所以不再按模式隐藏它，只隐藏被它代理的两个内部值（lora_dir / lora_name）。
   for (const w of tabWidgets(node)) {
     const owner = pageOfWidget(w.name);
-    const modeHidden = w.name === "lora_add" && !showAdd;
+    const forced = HIDDEN_WIDGETS.includes(w.name);
     // 未登记的控件保持常显（宁可不分页，也不能把参数藏没）
     const hidden = (!widgetHasLink(node, w))
-      && ((!!owner && owner !== tab) || modeHidden);
+      && (forced || (!!owner && owner !== tab));
     setWidgetTabHidden(node, w, hidden);
   }
   if (node._odWc) setPanelTabHidden(node, node._odWc, tab !== "main");
@@ -1651,7 +1680,7 @@ function hookWidgets(node) {
   if (node._odWcHooked) return;
   node._odWcHooked = true;
   enlargeTemplate(node);
-  for (const nm of ["template", "add_wildcard", "pick_mode", "lora_add",
+  for (const nm of ["template", "add_wildcard", "pick_mode", "lora_pick",
                     "batch_source", "line_index", "max_tasks", "max_depth", "lora_mode", "lora_dir"]) {
     const w = widgetOf(node, nm);
     if (!w || w._odWcWrapped) continue;
@@ -1680,21 +1709,24 @@ function hookWidgets(node) {
           }
           return r;
         }
-        if (nm === "lora_add") {
-          // 录入下拉：点一项就追加到「自定义 LoRA 列表」并复位，下面通用统计会重复触发，直接返回
-          addCustomLora(node);
+        if (nm === "lora_pick") {
+          // 树形下拉：点目录/点文件写哪个值由当前 lora_mode 决定，本身已处理完，跳过通用统计
+          pickLora(node);
           return r;
         }
         scheduleCount(node);
         renderStatus(node);
         if (nm === "lora_dir") refreshLoraNames(node);
-        // LoRA 模式变化要重算可见性（「添加到列表」只在自定义列表模式下显示），
-        // 并重新套一次页高：刚显示的控件会把节点撑高，不能让它压到面板底下
+        // LoRA 模式变化会改变「选择 LoRA」下拉的行为与提示 → 重算页高并刷新提示/候选清单
         if (nm === "lora_mode") {
           const page = currentPageId(node.properties);
           applyTabPage(node, page);
           applyPageSize(node, page);
           refreshLoraNames(node);
+          const hint = loraPickHint(wv(node, "lora_mode", "不使用"));
+          if (node._odWc) node._odWc.last = hint;
+          toastMsg(node, hint, "info");
+          renderStatus(node);
         }
       } catch (_) {}
       return r;

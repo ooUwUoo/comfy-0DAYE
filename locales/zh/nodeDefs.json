@@ -30,8 +30,9 @@
       "lora_count_mode": { "name": "数量模式" },
       "lora_count_min": { "name": "最少个数" },
       "lora_count_max": { "name": "最多个数" },
-      "lora_dir": { "name": "LoRA 目录" },
-      "lora_name": { "name": "LoRA 名称" },
+      "lora_pick": { "name": "选择 LoRA（目录树）" },
+      "lora_dir": { "name": "LoRA 目录（内部）" },
+      "lora_name": { "name": "LoRA 名称（内部）" },
       "lora_weight_mode": { "name": "权重模式" },
       "lora_weight": { "name": "权重" },
       "lora_weight_min": { "name": "权重下限" },
@@ -49,7 +50,6 @@
       "dispatch_mode": { "name": "派发模式" },
       "auto_clean_stop": { "name": "停止时清理" },
       "auto_clean_error": { "name": "出错时清理" },
-      "lora_add": { "name": "添加到列表" },
       "lora_custom": { "name": "自定义 LoRA 列表" }
     },
     "outputs": {
