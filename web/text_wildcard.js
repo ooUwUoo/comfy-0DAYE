@@ -26,7 +26,7 @@ import {
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
   appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora,
   buildLoraPickOptions, decideLoraPick, loraPickHint, HIDDEN_WIDGETS,
-  canonicalLoraPath, loraNameOptions, loraDirOptions,
+  canonicalLoraPath, loraNameOptions, loraDirOptions, loraStatusText,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
@@ -254,6 +254,13 @@ function renderStatus(node) {
     cursor: st.cursor,
     loraMode: wv(node, "lora_mode", "不使用"),
     loraText: s.lora,
+    loraCurrent: loraStatusText({
+      loraMode: wv(node, "lora_mode", "不使用"),
+      loraName: wv(node, "lora_name", ""),
+      loraDir: wv(node, "lora_dir", "（全部）"),
+      loraCustom: wv(node, "lora_custom", ""),
+      lastAdded: st.lastCustom || "",
+    }),
     last: st.last,
     warn: s.warn,
     notice: s.notice,
@@ -498,7 +505,10 @@ function pickLora(node) {
     const res = appendCustomLora(wv(node, "lora_custom", ""), act.file);
     if (res.added) {
       setWidgetValue(node, "lora_custom", res.text);
-      if (st) st.last = `已添加到自定义列表：${res.name}`;
+      if (st) {
+        st.last = `已添加到自定义列表：${res.name}`;
+        st.lastCustom = res.name; // 只读状态行显示「已加入 xxx（共 N 项）」
+      }
       renderStatus(node);
     } else if (res.reason === "dup") {
       const msg = `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`;
@@ -1700,7 +1710,8 @@ function hookWidgets(node) {
   node._odWcHooked = true;
   enlargeTemplate(node);
   for (const nm of ["template", "add_wildcard", "pick_mode", "lora_pick",
-                    "batch_source", "line_index", "max_tasks", "max_depth", "lora_mode", "lora_dir"]) {
+                    "batch_source", "line_index", "max_tasks", "max_depth", "lora_mode", "lora_dir",
+                    "lora_custom"]) {
     const w = widgetOf(node, nm);
     if (!w || w._odWcWrapped) continue;
     w._odWcWrapped = true;
@@ -1734,6 +1745,8 @@ function hookWidgets(node) {
           return r;
         }
         scheduleCount(node);
+        // 手动编辑自定义列表 → 清掉「最近追加」，只读状态行回到「自定义列表 N 项」
+        if (nm === "lora_custom" && node._odWc) node._odWc.lastCustom = "";
         renderStatus(node);
         if (nm === "lora_dir") refreshLoraNames(node);
         // LoRA 模式变化会改变「选择 LoRA」下拉的行为与提示 → 重算页高并刷新提示/候选清单
