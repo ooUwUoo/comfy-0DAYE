@@ -2960,9 +2960,8 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
              lora_custom="",
              lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
              lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
-             lora_trigger_switch=True, lora_trigger_pos="段首",
-             lora_trigger_layout="整段一行", lora_trigger_sep=", ",
-             lora_clip_weight=-1.0, lora_trigger_text="", trigger_text=None,
+             lora_trigger_switch=True, lora_trigger_layout="整段一行", lora_trigger_sep=", ",
+             lora_clip_weight=-1.0, trigger_text=None,
              lora_seed_offset=0, dispatch_index=-1, dispatch_mode=False,
              dispatch_cursor=-1, dry_run=False):
     """一次执行的全部计算（节点层只负责传参 + 组装输出）。
@@ -3113,9 +3112,8 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
             if _unk:
                 report_bits.append("自定义列表里未在 LoRA 清单 " + "、".join(_unk[:3]))
 
-    # ---- 触发词拼接（sidecar > 手动触发词 > 动态端口，去重保序）
-    manual = [t.strip() for t in re.split(r"[,，\n]+", (lora_trigger_text or "")) if t.strip()]
-    manual += [t.strip() for t in re.split(r"[,，\n]+", (trigger_text or "")) if t.strip()]
+    # ---- 触发词拼接：sidecar（按 LoRA 顺序）> 动态端口，去重保序，统一拼在段首
+    port_words = [t.strip() for t in re.split(r"[,，\n]+", (trigger_text or "")) if t.strip()]
     trig_enabled = bool(lora_trigger_switch)
     trig_notes = set()
     final_texts = []
@@ -3128,23 +3126,20 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
                     trig_notes.add(str(got["note"]))
                 for w in got["words"]:
                     words.extend(t.strip() for t in re.split(r"[,，\n]+", w) if t.strip())
-        words.extend(manual)
+        words.extend(port_words)
         seen, uniq = set(), []
         for w in words:
             if w and w not in seen:
                 seen.add(w)
                 uniq.append(w)
-        # 触发词位置独立生效：段首=顶在最前；段尾=紧挨在 LoRA 标签之前
+        # 触发词固定拼在段首（不再提供段首/段尾开关）
         body = txt
         if uniq:
             if lora_trigger_layout == "每 LoRA 一行":
                 trig_str = "\n".join(uniq)
             else:
                 trig_str = lora_trigger_sep.join(uniq)
-            if lora_trigger_pos == "段尾":
-                body = _seam_join(body, trig_str, lora_trigger_sep)
-            else:
-                body = _seam_join(trig_str, body, lora_trigger_sep)
+            body = _seam_join(trig_str, body, lora_trigger_sep)
         # 标签一律集中在提示词末尾（正文里已经写好的 <lora:…> 也一并摘出来收到末尾），
         # 标签之间、标签与正文之间都只留一个空格，避免出现双空格
         body, inline_tags = split_lora_tags(body)

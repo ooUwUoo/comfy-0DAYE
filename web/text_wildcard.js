@@ -1710,7 +1710,7 @@ const ADV_WIDGETS = [
   "batch_source", "line_index", "state_key", "max_depth", "sequence_scope",
   "lora_count_mode", "lora_count_min", "lora_count_max", "lora_weight_min",
   "lora_weight_max", "lora_weights", "lora_weight_jitter", "lora_trigger_sep",
-  "lora_clip_weight", "lora_trigger_text", "lora_seed_offset", "dispatch_index",
+  "lora_clip_weight", "lora_seed_offset", "dispatch_index",
   "dispatch_mode", "auto_clean_stop", "auto_clean_error",
 ];
 function applyAdvancedFallback(node) {

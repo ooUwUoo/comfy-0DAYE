@@ -266,29 +266,19 @@ class TextWildcardProcessor(io.ComfyNode):
                     label_on="拼接触发词",
                     label_off="不拼接触发词",
                     tooltip=(
-                        "是否把 LoRA 触发词拼进提示词。来源按优先级：\n"
+                        "是否把 LoRA 触发词拼进提示词。触发词来源按优先级：\n"
                         "1) <同名>.trigger.txt；2) <同名>.metadata.json / .civitai.info / .json 里的训练词"
                         "（civitai.trainedWords、顶层 trainedWords、activation text，"
                         "以及 description 里「触发词：」这种明确标注的段落）；3) <同名>.txt；"
-                        "4) 手动触发词；5) 动态触发词端口。\n"
-                        "**不读 tags**：Civitai 的 tags 是模型属性标签（tool/moss/style…），不是提示词里的触发词，"
+                        "4) 动态触发词端口 trigger_text。\n"
+                        "不读 tags：Civitai 的 tags 是模型属性标签（tool/moss/style…），不是提示词里的触发词，"
                         "只有 tags 的 LoRA 就是不拼任何词。\n"
-                        "注意：关掉后任何来源的触发词都不会出现；同一个 LoRA 只取第一个命中的来源，"
-                        "多个 LoRA 之间的触发词合并去重；"
-                        "元数据文件坏了或没有可用字段会跳过并写进报告。\n"
+                        "注意：关掉后 sidecar 与端口的触发词都不会拼进来（<lora:…> 标签不受影响）；"
+                        "同一个 LoRA 只取第一个命中的来源，所有触发词合并去重后固定拼在段首，"
+                        "LoRA 标签固定收在末尾；元数据文件坏了或没有可用字段会跳过并写进报告。\n"
                         "sidecar 一般都和模型放在同一个目录，按模型真实路径直接读，无需配置；"
                         "只有元数据与模型分处两地时，才需要在 user/0DAYE/lora_meta_roots.txt "
                         "里登记「元数据镜像根」。"
-                    ),
-                ),
-                io.Combo.Input(
-                    "lora_trigger_pos",
-                    options=["段首", "段尾"],
-                    default="段首",
-                    tooltip=(
-                        "触发词放在提示词段首还是段尾。只在拼接触发词开启时生效。\n"
-                        "注意：<lora:…> 标签固定收在提示词末尾；选「段尾」时触发词紧挨在标签之前"
-                        "（正文 …, 触发词 <lora:a:1.0>），选「段首」时触发词在最前、标签在最后，互不干扰。"
                     ),
                 ),
                 io.Combo.Input(
@@ -324,23 +314,15 @@ class TextWildcardProcessor(io.ComfyNode):
                     ),
                 ),
                 io.String.Input(
-                    "lora_trigger_text",
-                    multiline=True,
-                    default="",
-                    advanced=True,
-                    tooltip=(
-                        "手动追加的触发词（逗号或换行分隔），会和 sidecar / 动态端口读到的触发词合并去重。\n"
-                        "注意：只在拼接触发词开启时生效。"
-                    ),
-                ),
-                io.String.Input(
                     "trigger_text",
                     optional=True,
                     force_input=True,
                     tooltip=(
-                        "动态触发词端口（字符串线）：接 LoraManager 这类加载器的触发词输出；"
-                        "没接线或静音时忽略。\n"
-                        "注意：这条线只提供触发词，不提供 LoRA 名称与权重。"
+                        "动态触发词端口（字符串线）：接 LoraManager 这类加载器的触发词输出。\n"
+                        "接上后这里的词与 sidecar 读到的触发词合并、去重，统一放在段首"
+                        "（sidecar 的词在前，端口传入的词在后）；没接线或静音时忽略。\n"
+                        "注意：这条线只提供触发词，不提供 LoRA 名称与权重；"
+                        "想手写触发词直接写在「提示词模板」里即可。"
                     ),
                 ),
                 io.Int.Input(
@@ -492,9 +474,9 @@ class TextWildcardProcessor(io.ComfyNode):
                 lora_custom="", lora_add="",
                 lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
                 lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
-                lora_trigger_switch=True, lora_trigger_pos="段首",
+                lora_trigger_switch=True,
                 lora_trigger_layout="整段一行", lora_trigger_sep=", ",
-                lora_clip_weight=-1.0, lora_trigger_text="", trigger_text=None,
+                lora_clip_weight=-1.0, trigger_text=None,
                 lora_seed_offset=0, dispatch_index=-1, dispatch_mode=False,
                 dispatch_cursor=-1, auto_clean_stop=True, auto_clean_error=True):
         if lora_dir == LORA_ALL:
@@ -510,9 +492,9 @@ class TextWildcardProcessor(io.ComfyNode):
             lora_weight_mode=lora_weight_mode, lora_weight=lora_weight,
             lora_weight_min=lora_weight_min, lora_weight_max=lora_weight_max,
             lora_weights=lora_weights, lora_weight_jitter=lora_weight_jitter,
-            lora_trigger_switch=lora_trigger_switch, lora_trigger_pos=lora_trigger_pos,
+            lora_trigger_switch=lora_trigger_switch,
             lora_trigger_layout=lora_trigger_layout, lora_trigger_sep=lora_trigger_sep,
-            lora_clip_weight=lora_clip_weight, lora_trigger_text=lora_trigger_text,
+            lora_clip_weight=lora_clip_weight,
             trigger_text=trigger_text, lora_seed_offset=lora_seed_offset,
             dispatch_index=dispatch_index, dispatch_mode=dispatch_mode,
             dispatch_cursor=dispatch_cursor,

@@ -338,7 +338,7 @@ export const PAGE_WIDGETS = {
          "lora_dir", "lora_name", "lora_custom", "lora_add", "lora_weight_mode",
          "lora_weight", "lora_weight_min", "lora_weight_max", "lora_weights",
          "lora_weight_jitter", "lora_trigger_switch",
-         "lora_trigger_pos", "lora_trigger_layout", "lora_trigger_sep", "lora_trigger_text",
+         "lora_trigger_layout", "lora_trigger_sep",
          "trigger_text", "lora_seed_offset"],
   adv: ["max_depth", "sequence_scope", "batch_source", "line_index", "state_key",
         "lora_clip_weight", "dispatch_index", "dispatch_cursor", "dispatch_mode",
