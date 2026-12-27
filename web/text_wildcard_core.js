@@ -251,6 +251,48 @@ export function loraPickHint(loraMode) {
 // 这些控件是「内部值」：由 lora_pick 树形下拉写入，LoRA 页不再直接展示（值照常提交给引擎）。
 export const HIDDEN_WIDGETS = ["lora_dir", "lora_name"];
 
+// —— 隐藏内部值的选项集合 ——
+// 隐藏不等于不校验：ComfyUI 仍会拿控件值去比 options.values，值不在集合里就报「不可用」。
+// 所以重建选项时一律「新清单 ∪ 当前值」：当前值永远留在集合里且保持选中，绝不回落到空。
+function _normLoraPath(s) {
+  return String(s == null ? "" : s).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+// 值 → 清单里的同一条（斜杠/大小写归一后相等就算命中），返回清单里的原始写法；
+// 命中不了就原样返回（调用方会把它补进选项）。
+export function canonicalLoraPath(value, options = []) {
+  const v = String(value == null ? "" : value);
+  if (!v) return "";
+  const key = _normLoraPath(v).toLowerCase();
+  for (const o of Array.isArray(options) ? options : []) {
+    if (typeof o === "string" && _normLoraPath(o).toLowerCase() === key) return o;
+  }
+  return v;
+}
+
+// lora_name 的选项：空占位 + 全量 LoRA 清单 + （若不在其中）当前值。
+// 不再按 lora_dir 过滤——它是隐藏内部值，值域收窄只会让已选值被判「不可用」而拦住执行。
+// 当前值放最后，保证「用户刚点的那个」不会被丢掉，也不会被挤到第一项/空值。
+export function loraNameOptions({ names = [], current = "" } = {}) {
+  const out = [""];
+  for (const n of Array.isArray(names) ? names : []) {
+    if (typeof n !== "string" || !n) continue;
+    out.push(n);
+  }
+  if (current && !out.includes(current)) out.push(String(current));
+  return out;
+}
+
+// lora_dir 的选项：全部 + 所有目录 + （若不在其中）当前值（目录被删/改名时不丢选择）。
+export function loraDirOptions({ dirs = [], current = "", allDir = "（全部）" } = {}) {
+  const out = [allDir];
+  for (const d of Array.isArray(dirs) ? dirs : []) {
+    if (typeof d === "string" && d && !out.includes(d)) out.push(d);
+  }
+  if (current && !out.includes(current)) out.push(String(current));
+  return out;
+}
+
 // 批次暂停相关：进度文案 / 按钮可用矩阵 / 三处确认文案（纯逻辑，Node 可直接测）
 export function fmtClock(ts) {
   const n = Number(ts);

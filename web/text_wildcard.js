@@ -26,6 +26,7 @@ import {
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
   appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora,
   buildLoraPickOptions, decideLoraPick, loraPickHint, HIDDEN_WIDGETS,
+  canonicalLoraPath, loraNameOptions, loraDirOptions,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
@@ -150,6 +151,12 @@ function wv(node, name, dflt) {
   const w = widgetOf(node, name);
   if (!w || w.value === undefined || w.value === null) return dflt;
   return w.value;
+}
+// 取某个 combo 当前的选项集合（用于「写入值必须是选项里的那一条」的归一）
+function widgetOptions(node, name) {
+  const w = widgetOf(node, name);
+  const o = w?.options?.values;
+  return Array.isArray(o) ? o.filter((x) => typeof x === "string") : [];
 }
 // 取值方式统一读取：两种引擎、数字下标、全角括号都归一到 PICK_MODES 里的那一项
 function pickModeOf(node) {
@@ -369,7 +376,9 @@ async function refreshDirs(node, force, silent) {
     const d = await r.json();
     if (Array.isArray(d?.dirs) && d.dirs.length) st.stat.files = d.file_count;
     if (Array.isArray(d?.lora_dirs)) {
-      setWidgetOptions(node, "lora_dir", ["（全部）"].concat(d.lora_dirs));
+      // 当前值若已被删掉/改名（或来自树形下拉的 / 写法），补进选项里保持选中，不回落到（全部）
+      setWidgetOptions(node, "lora_dir",
+        loraDirOptions({ dirs: d.lora_dirs, current: wv(node, "lora_dir", "（全部）") }));
     }
     // 配置了但当前不存在的词库根（路径写错 / 目录被删 / 移动硬盘没插）
     st.missingRoots = Array.isArray(d?.missing) ? d.missing : [];
@@ -451,22 +460,25 @@ async function resolvePreview(node) {
 }
 
 async function refreshLoraNames(node) {
-  const dir = wv(node, "lora_dir", "（全部）");
+  const st = node._odWc;
+  // 请求序号：晚到的旧响应直接丢弃，避免覆盖用户刚点选的值
+  const seq = st ? (st.loraSeq = (st.loraSeq || 0) + 1) : 0;
   try {
     // 一次拿全量清单：树形下拉要用全部（目录由前端按 `/` 反推），
-    // 隐藏的 lora_name 候选再按当前目录前缀本地过滤（与 lora_names_in 的前缀规则一致）。
+    // 隐藏的 lora_name 也直接用全量清单（不再按目录过滤）。
     const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/lora_names?dir=");
     if (!r.ok) return;
     const d = await r.json();
     if (!Array.isArray(d?.names)) return;
+    if (st && st.loraSeq !== seq) return;
     const all = d.names.filter((x) => x);
+    // lora_name 是隐藏内部值：选项恒为「全量清单 ∪ 当前值」，不按 lora_dir 收窄
+    // （收窄会让已选值掉出选项集合，前端判为「不可用」直接拦住执行）。
+    // 当前值在「此刻」重读：异步期间用户可能刚点完一项，不能用进入函数时捕获的旧值。
+    const names = loraNameOptions({ names: all, current: wv(node, "lora_name", "") });
+    setWidgetOptions(node, "lora_name", names);
     setWidgetOptions(node, "lora_pick",
       buildLoraPickOptions({ names: all, wholeDir: WHOLE_DIR }));
-    const pref = (!dir || dir === "（全部）") ? "" : dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
-    const names = pref
-      ? [""].concat(all.filter((n) => n.replace(/\\/g, "/").startsWith(pref)))
-      : [""].concat(all);
-    setWidgetOptions(node, "lora_name", names);
   } catch (_) {}
 }
 
@@ -498,16 +510,23 @@ function pickLora(node) {
     return;
   }
   if (act.kind === "name") {
-    setWidgetValue(node, "lora_name", act.file);
-    if (st) st.last = `已写入 LoRA 名称：${act.file}`;
-    toastMsg(node, `LoRA 名称 = ${act.file}`, "info");
+    // 写回「选项清单里的那一条」：树里是 / 写法、清单可能是 \ 写法，直接写 / 会被前端判成不可用
+    const opts = widgetOptions(node, "lora_name");
+    const v = canonicalLoraPath(act.file, opts);
+    setWidgetValue(node, "lora_name", v);
+    if (!opts.includes(v)) setWidgetOptions(node, "lora_name", opts.concat([v]));
+    if (st) st.last = `已写入 LoRA 名称：${v}`;
+    toastMsg(node, `LoRA 名称 = ${v}`, "info");
     renderStatus(node);
     reset();
     return;
   }
   if (act.kind === "dir") {
-    setWidgetValue(node, "lora_dir", act.dir || "（全部）");
-    if (st) st.last = act.notice || `已写入 LoRA 目录：${act.dir}`;
+    const dopts = widgetOptions(node, "lora_dir");
+    const v = canonicalLoraPath(act.dir || "（全部）", dopts);
+    setWidgetValue(node, "lora_dir", v);
+    if (!dopts.includes(v)) setWidgetOptions(node, "lora_dir", dopts.concat([v]));
+    if (st) st.last = act.notice || `已写入 LoRA 目录：${v}`;
     if (act.notice) toastMsg(node, act.notice, "info");
     renderStatus(node);
     refreshLoraNames(node);
