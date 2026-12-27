@@ -622,6 +622,29 @@ def list_files(dir_key):
     return [WHOLE_DIR] + out
 
 
+def wildcard_tree():
+    """「添加通配符」下拉用：所有目录与文件的相对路径（不含根标签，去重排序）。
+
+    目录 = 文件相对路径的各级父目录；文件 = 相对路径去扩展名。与 __引用__ 语义一致：
+    跨根匹配同名路径，不区分来自哪个根（引用时 _match_files 也按相对路径匹配）。
+    """
+    data = build_index()
+    dirs, files, seen_files = set(), [], set()
+    for f in data["files"]:
+        rel = f["rel"]
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        parts = parent.split("/") if parent else []
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+        stem_rel = os.path.splitext(rel)[0]
+        if stem_rel not in seen_files:
+            seen_files.add(stem_rel)
+            files.append(stem_rel)
+    dirs_list = sorted(dirs, key=lambda s: (_ascii_lower(s), s))
+    files.sort(key=lambda s: (_ascii_lower(s), s))
+    return {"dirs": dirs_list, "files": files}
+
+
 def dir_files(dir_key, rel_prefix=""):
     """某目录（递归）下的词库文件；rel_prefix 进一步限定该目录内的子路径。"""
     data = build_index()
@@ -762,6 +785,15 @@ def _match_files(key):
     exact = data["by_key"].get(q)
     if exact:
         return list(exact)
+
+    # 目录引用：__目录路径__ 命中该目录（递归）下所有词库文件，随机取一行。
+    # 兼容两种写法：相对根的目录（key 前缀，key 已 ASCII 小写）与带根标签的目录（dir 键前缀）。
+    dir_hits = [f for f in files
+                if f["key"].startswith(q + "/")
+                or _ascii_lower(f["dir"]) == q
+                or _ascii_lower(f["dir"]).startswith(q + "/")]
+    if dir_hits:
+        return dir_hits
 
     stem_hits = [f for f in files if f["stem"] == q]
     if stem_hits:
@@ -1555,14 +1587,76 @@ def _parse_weight_list(text):
     return out
 
 
+# 自定义 LoRA 列表：一项一个，写成 `名字` 或 `名字:权重`，用逗号/中文逗号/分号/换行分隔。
+# 名字与「LoRA 名称」下拉同源（可带子目录与 .safetensors 后缀），执行时按原样去找。
+_CUSTOM_LORA_SEP_RE = re.compile(r"[,，;；\r\n]+")
+
+
+def _split_custom_lora_item(item):
+    """'名字:权重' → (名字, 权重)；尾部不是数字就整体当名字（权重 None = 按权重模式取）。"""
+    s = (item or "").strip()
+    if not s:
+        return "", None
+    head, sep, tail = s.rpartition(":")
+    if sep and head.strip():
+        try:
+            return head.strip(), float(tail.strip())
+        except ValueError:
+            pass
+    return s, None
+
+
+def _normalize_lora_key(name):
+    """LoRA 名字归一：正斜杠、去首尾斜杠、ASCII 小写（去重与清单比对共用）。"""
+    return _ascii_lower((name or "").replace("\\", "/").strip().strip("/"))
+
+
+def _parse_custom_loras(text):
+    """自定义 LoRA 列表 → [(名字, 权重或 None)]；按名字去重并保持书写顺序。"""
+    out, seen = [], set()
+    for part in _CUSTOM_LORA_SEP_RE.split(text or ""):
+        name, w = _split_custom_lora_item(part)
+        if not name:
+            continue
+        key = _normalize_lora_key(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((name, w))
+    return out
+
+
+def custom_lora_unknown(items):
+    """自定义列表里不在 LoRA 清单中的名字（保持原写法；清单为空时不判定，避免全报）。"""
+    names = lora_names()
+    if not names:
+        return []
+    have = set()
+    for n in names:
+        k = _normalize_lora_key(n)
+        have.add(k)
+        have.add(os.path.splitext(k)[0])   # 允许不写扩展名
+    out = []
+    for name, _w in items:
+        k = _normalize_lora_key(name)
+        if k in have or os.path.splitext(k)[0] in have:
+            continue
+        out.append(name)
+    return out
+
+
 def _round2(v):
     return round(float(v) + 1e-9, 2)
 
 
 def plan_lora(mode, dir_name, fixed_name, count, count_mode, count_min, count_max,
               weight_mode, weight, weight_min, weight_max, weights_text,
-              jitter, seed, state_key, index, offset=0, store=None):
-    """单条任务的 LoRA 计划 → [(name, weight)]；mode=不使用 返回 []。"""
+              jitter, seed, state_key, index, offset=0, store=None, custom_text=""):
+    """单条任务的 LoRA 计划 → [(name, weight)]；mode=不使用 返回 []。
+
+    mode=自定义列表 时只看 custom_text：数量模式=固定 按顺序取前 N 个，
+    数量模式=范围随机 随机取 N 个不重复；列表里写死的 `名字:权重` 优先于权重模式。
+    """
     if not mode or mode == "不使用":
         return []
 
@@ -1576,20 +1670,29 @@ def plan_lora(mode, dir_name, fixed_name, count, count_mode, count_min, count_ma
     n = max(1, min(10, n))
 
     rng = _lora_rng(seed, state_key, index, offset)
-    picked = []
-    if mode == "固定":
+    picked = []  # [(名字, 列表里写死的权重或 None)]
+    if mode == "自定义列表":
+        items = _parse_custom_loras(custom_text)
+        if not items:
+            return []   # 列表为空 = 不挂 LoRA
+        k = min(n, len(items))
+        if count_mode == "范围随机":
+            picked = [items[i] for i in rng.sample(range(len(items)), k)]
+        else:
+            picked = items[:k]
+    elif mode == "固定":
         if fixed_name:
-            picked = [fixed_name]
+            picked = [(fixed_name, None)]
     elif mode == "目录轮转":
         cands = _lora_candidates(dir_name)
         if cands:
             if store is not None:
                 key = f"{int(state_key)}:lora:{dir_name or '.'}"
                 cur = store.get_seq(key, kind="lora_seq")
-                picked = [cands[(cur + j) % len(cands)] for j in range(min(n, len(cands)))]
+                picked = [(cands[(cur + j) % len(cands)], None) for j in range(min(n, len(cands)))]
                 store.bump_seq(key, 1, kind="lora_seq")
             else:
-                picked = [cands[j % len(cands)] for j in range(min(n, len(cands)))]
+                picked = [(cands[j % len(cands)], None) for j in range(min(n, len(cands)))]
     else:  # 目录随机 / 目录批量
         cands = _lora_candidates(dir_name)
         if cands:
@@ -1597,18 +1700,20 @@ def plan_lora(mode, dir_name, fixed_name, count, count_mode, count_min, count_ma
                 # 整批共用同一组（不含 task_index）→ 一个批次内 LoRA 一致
                 brng = _lora_rng(seed, state_key, 0, offset)
                 k = min(n, len(cands))
-                picked = [cands[i] for i in sorted(brng.sample(range(len(cands)), k))]
+                picked = [(cands[i], None) for i in sorted(brng.sample(range(len(cands)), k))]
             else:
                 k = min(n, len(cands))
-                picked = [cands[i] for i in rng.sample(range(len(cands)), k)]
+                picked = [(cands[i], None) for i in rng.sample(range(len(cands)), k)]
 
     if not picked:
         return []
 
     wl = _parse_weight_list(weights_text)
     out = []
-    for j, name in enumerate(picked):
-        if weight_mode == "范围随机":
+    for j, (name, listed_w) in enumerate(picked):
+        if listed_w is not None:
+            w = float(listed_w)          # 自定义列表里写死的权重优先
+        elif weight_mode == "范围随机":
             lo, hi = float(weight_min), float(weight_max)
             if hi < lo:
                 lo, hi = hi, lo
@@ -1624,10 +1729,18 @@ def plan_lora(mode, dir_name, fixed_name, count, count_mode, count_min, count_ma
 
 
 def lora_tag(name, weight, clip_weight=-1.0):
-    """单个 LoRA 标签：<lora:name:w> / <lora:name:w:clip>。"""
-    nm = (name or "").replace("\\", "/")
-    if nm.lower().endswith((".safetensors", ".ckpt", ".pt", ".bin", ".gguf")):
+    """单个 LoRA 标签：<lora:文件名:w> / <lora:文件名:w:clip>。
+
+    名称只写文件名（去目录、去模型扩展名）：这是 Civitai / A1111 的通行写法
+    （LoraManager 的 legacy 默认格式同款），下游按名字找文件的解析器（LoraManager
+    文本加载器、LoRA Syntax → Path 等）都支持按文件名解析；反过来把子目录写进标签
+    会随提示词进入图片元数据，暴露本地存放结构，Civitai 也匹配不到资源。
+    需要精确路径的场景请直接用 LoRA 加载器节点，本节点只产出文本标签。"""
+    nm = os.path.basename((name or "").replace("\\", "/"))
+    if nm.lower().endswith((".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".sft")):
         nm = os.path.splitext(nm)[0]
+    if not nm:
+        return ""
     w = _round2(max(0.0, min(2.0, float(weight))))
     try:
         cw = float(clip_weight)
@@ -2454,10 +2567,15 @@ def preview_counts(template, wildcard_dir="", wildcard_file="", max_depth=64,
         skey = 0
     ref_key = _first_ref_key(tokens)
     cursor = get_store().get_seq(f"{skey}:wc:{_norm_query(ref_key)}") if ref_key else 0
+    _point, ref_lines = first_ref_point(tokens)
     return {
         "combo": combo,
         "combo_text": format_count(combo),
         "lines": len(base),
+        # 模板里第一个 __引用__（空模板的隐式引用 @sel: 不算）：面板据此显示「引用：__x__」
+        # 和该引用的行数（词库目录已隐藏，行数要跟着模板引用走才有意义）
+        "ref_key": "" if ref_key.startswith(_VIRTUAL_REF_PREFIX) else ref_key,
+        "ref_lines": ref_lines,
         "enumeration": plan_product(cards),
         "points": len(cards),
         "batch": plan_size(template, pick_mode, batch_source, max_tasks,
@@ -2477,14 +2595,18 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
              line_index=1, state_key=-1, max_depth=64, sequence_scope="仅词库行",
              lora_mode="不使用", lora_count=1, lora_count_mode="固定",
              lora_count_min=1, lora_count_max=1, lora_dir="", lora_name="",
+             lora_custom="",
              lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
              lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
              lora_trigger_switch=True, lora_trigger_pos="段首",
              lora_trigger_layout="整段一行", lora_trigger_sep=", ",
              lora_clip_weight=-1.0, lora_trigger_text="", trigger_text=None,
              lora_seed_offset=0, dispatch_index=-1, dispatch_mode=False,
-             dispatch_cursor=-1):
-    """一次执行的全部计算（节点层只负责传参 + 组装输出）。"""
+             dispatch_cursor=-1, dry_run=False):
+    """一次执行的全部计算（节点层只负责传参 + 组装输出）。
+
+    dry_run=True：预览用，只读游标、不推进、不落盘（顺序/逐行推进也只算不写）。
+    """
     template = template or ""
     state_key = int(state_key if state_key is not None else -1)
     if state_key < 0:
@@ -2494,8 +2616,9 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     line_index = max(1, int(line_index or 1))
 
     store = get_store()
-    # 派发模式：整批由前端逐条送出，每条都重算同一份清单 → 期间冻结游标
-    eff_store = _FrozenStore(store) if dispatch_mode else store
+    # 派发模式：整批由前端逐条送出，每条都重算同一份清单 → 期间冻结游标；
+    # dry_run（预览）同理只读不写。
+    eff_store = _FrozenStore(store) if (dispatch_mode or dry_run) else store
     mode = _MODE_MAP.get(pick_mode, "random")
     scope_all = (sequence_scope == "整句模板")
     one_step = (pick_mode == "逐行推进")
@@ -2608,10 +2731,22 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
         picks = plan_lora(lora_mode, lora_dir, lora_name, lora_count, lora_count_mode,
                           lora_count_min, lora_count_max, lora_weight_mode,
                           lora_weight, lora_weight_min, lora_weight_max, lora_weights,
-                          lora_weight_jitter, seed, state_key, i, lora_seed_offset, eff_store)
+                          lora_weight_jitter, seed, state_key, i, lora_seed_offset, eff_store,
+                          custom_text=lora_custom)
         lora_plans.append(picks)
         lora_syntax_list.append(", ".join(
-            lora_tag(nm, w, lora_clip_weight) for nm, w in picks))
+            t for t in (lora_tag(nm, w, lora_clip_weight) for nm, w in picks) if t))
+
+    # 自定义列表的说明：空列表退化为不挂；清单里没有的名字不静默挂载，写进报告
+    if lora_mode == "自定义列表":
+        _custom_items = _parse_custom_loras(lora_custom)
+        if not _custom_items:
+            report_bits.append("自定义 LoRA 列表为空，本条不挂 LoRA")
+        else:
+            report_bits.append(f"自定义 LoRA {len(_custom_items)} 项")
+            _unk = custom_lora_unknown(_custom_items)
+            if _unk:
+                report_bits.append("自定义列表里未在 LoRA 清单 " + "、".join(_unk[:3]))
 
     # ---- 触发词拼接（手动端口 + sidecar，去重保序）
     manual = [t.strip() for t in re.split(r"[,，\n]+", (trigger_text or "")) if t.strip()]
@@ -2723,6 +2858,7 @@ def fingerprint(**kw):
         str(kw.get("line_index", 1)), str(kw.get("max_depth", 64)),
         str(kw.get("sequence_scope", "仅词库行")), str(kw.get("lora_mode", "")),
         str(kw.get("lora_dir", "")), str(kw.get("lora_name", "")),
+        str(kw.get("lora_custom", "")),
         str(kw.get("lora_count", 1)), str(kw.get("lora_weight", 1.0)),
         str(kw.get("dispatch_index", -1)), seq_part, file_fingerprint(paths),
     ])

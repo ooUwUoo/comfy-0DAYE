@@ -1,4 +1,4 @@
-// 多功能文本通配符（TextWildcardProcessor）前端面板 —— comfy_0DAYE
+﻿// 多功能文本通配符（TextWildcardProcessor）前端面板 —— comfy_0DAYE
 // 节点体内是一块 DOM 面板：状态行（词库/行数/组合数/本批/游标/LoRA）+ 8 个操作按钮，
 // 高度可由底部手柄单独拖动，持久化在 node.properties.odWcH（随工作流保存）。
 //
@@ -20,20 +20,27 @@ import { app } from "../../../scripts/app.js";
 import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPanelResync } from "./od_engine.js";
 import {
   decideStateKey, buildStatusLines, keyConflictText, batchMetaText, missingRootsText,
-  planSeeds, batchOneText, autoTemplateRef, CTRL_WIDGET,
+  planSeeds, batchOneText, CTRL_WIDGET,
   PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
-  mergeOptions, PICK_MODES, normalizeComboValue, guardText,
+  mergeOptions, PICK_MODES, DEFAULT_PICK_MODE, normalizeComboValue, guardText, maxTasksIdleText,
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
+  appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora, showLoraAdd,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
-const PANEL_H = 188; // 默认面板高度（px）：两行按钮（8 + 3）
+const PANEL_H = 204; // 默认面板高度（px）：取值方式说明一行 + 输出预览 + 两行按钮
 const PANEL_MIN = 132; // 面板最小高度（状态区可压扁，底部两行按钮 + 标签栏不被裁）
 const PANEL_MAX = 600; // 面板最大高度
 const COUNT_DEBOUNCE = 500; // 统计请求去抖（ms）
-const COUNT_TIMEOUT = 600; // 统计请求超时（ms）→ 按 >1e6 下限显示
+// 大词库目录（上千文件）build_index 首次扫描 + 组合数计算要 1 秒以上，冷启动更久；
+// 600ms 会频繁超时 → 统计失败把「本批」卡在旧值。放宽到 12 秒，配合超时下限显示。
+const COUNT_TIMEOUT = 12000; // 统计请求超时（ms）→ 按 >1e6 下限显示
 const BATCH_PROP = "odWcBatch"; // node.properties 里记录本批 {id,total,sent,ts,paused}
 const PAUSE_POLL_MS = 1500; // 暂停等待当前任务时的轮询间隔
+const TEMPLATE_MIN_H = 150; // 「提示词模板」手动输入框的基础最小高度（px）
+const TEMPLATE_CUT_LINES = 2; // 在基础高度上再矮几行（按前端 textarea 行高精确换算，不裁首行）
+const TEMPLATE_MAX_H = 420; // 拖高节点时文本区最多长到多高（px）
+const WHOLE_DIR = "（整个目录）"; // 目录引用叶子后缀：树形下拉里「目录」靠它变成可点选的叶子
 
 const STYLE_ID = "0daye-wcpanel-style";
 
@@ -51,6 +58,14 @@ div.dom-widget:has(> .od-wc){grid-column:1 / -1;min-width:0;}
     .od-wc-status{flex:1 1 auto;min-height:0;overflow-y:auto;white-space:pre-wrap;
       word-break:break-word;color:#c8ccd4;}
     .od-wc-line-warn{color:#d8a657;}
+    /* 输出预览区 */
+    .od-wc-preview{flex:none;margin-bottom:3px;border:1px solid #33333c;border-radius:3px;padding:3px 6px;}
+    .od-wc-preview-label{color:#8a8a96;font-size:10px;margin-bottom:2px;}
+    .od-wc-preview-body{color:#cfe8c0;font-size:12px;white-space:pre-wrap;word-break:break-word;
+      max-height:84px;overflow-y:auto;}
+    /* 取值方式说明：一行常驻，切换取值方式立即更新 */
+    .od-wc-modehint{flex:none;margin-bottom:3px;color:#9fb0c8;font-size:11px;
+      white-space:normal;word-break:break-word;}
     .od-wc-btns{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:4px;}
     /* 第二行（暂停 / 继续 / 放弃）：3 等分，与上面一行视觉上留一点间距 */
     .od-wc-btns2{grid-template-columns:repeat(3,1fr);margin-top:3px;}
@@ -137,7 +152,7 @@ function wv(node, name, dflt) {
 }
 // 取值方式统一读取：两种引擎、数字下标、全角括号都归一到 PICK_MODES 里的那一项
 function pickModeOf(node) {
-  return normalizeComboValue(wv(node, "pick_mode", PICK_MODES[0]), PICK_MODES, PICK_MODES[0]);
+  return normalizeComboValue(wv(node, "pick_mode", DEFAULT_PICK_MODE), PICK_MODES, DEFAULT_PICK_MODE);
 }
 
 // 统一可见反馈：状态行常驻 + 控制台留痕（按钮 1.2 秒的闪字容易被错过，只作辅助）
@@ -150,6 +165,19 @@ function notify(node, text) {
   try { renderStatus(node); } catch (_) {}
   return msg;
 }
+// 瞬时提示：优先用前端 toast（非第一页时状态面板是隐藏的，提示看不见）；
+// 老引擎没有 extensionManager 时退回状态行 + 控制台。
+function toastMsg(node, text, severity = "info") {
+  const msg = String(text || "");
+  try {
+    const t = app.extensionManager?.toast;
+    if (t?.add) {
+      t.add({ severity, summary: "多功能文本通配符", detail: msg, life: 3200 });
+      return msg;
+    }
+  } catch (_) {}
+  return notify(node, msg);
+}
 function setWidgetOptions(node, name, options) {
   const w = widgetOf(node, name);
   if (!w) return;
@@ -160,6 +188,8 @@ function setWidgetOptions(node, name, options) {
     w.options.values = merged.values;
     w.value = merged.value;
   } catch (_) {}
+  // 换选项会触发 Nodes 2.0 重算可见性（默认 shown）→ 把「当前页不该显示」的状态钉回去
+  if (node?._odWcTabHidden?.has(w)) setWidgetTabHidden(node, w, true);
 }
 
 // —— state_key=-1（自动）时写入当前节点实例编号 ——
@@ -200,10 +230,16 @@ function renderStatus(node) {
   const st = node._odWc;
   if (!st) return;
   const s = st.stat || {};
+  // 状态行只跟随模板：有 __引用__ 显示「引用：__x__」+ 该引用行数；模板为空/没引用分别提示
+  const tpl = String(wv(node, "template", "") || "");
+  const hasTpl = !!tpl.trim();
+  const refKey = s.refKey || "";
+  const showRef = !!(hasTpl && refKey);
+  const shownLines = showRef && typeof s.refLines === "number" ? s.refLines : s.lines;
   const { lines, warn } = buildStatusLines({
-    dir: wv(node, "wildcard_dir", ""),
-    file: wv(node, "wildcard_file", "（整个目录）"),
-    lines: s.lines,
+    ref: showRef ? refKey : "",
+    tplEmpty: !hasTpl,
+    lines: shownLines,
     files: s.files,
     combo: s.combo,
     batch: s.batch,
@@ -215,7 +251,11 @@ function renderStatus(node) {
     notice: s.notice,
     decWarn: s.decWarn,
     oneBatch: batchOneText({ pickMode: pickModeOf(node),
-                            batch: s.batch, lines: s.lines }),
+                            batch: s.batch, lines: shownLines,
+                            hasRef: showRef,
+                            maxTasks: wv(node, "max_tasks", 20) }),
+    maxTasksIdle: maxTasksIdleText({ pickMode: pickModeOf(node),
+                                    maxTasks: wv(node, "max_tasks", 20) }),
     keyConflict: keyConflictText(app.graph?._nodes || app.graph?.nodes || [], node.id,
                                  wv(node, "state_key", node.id)),
     missingRoots: missingRootsText(st.missingRoots),
@@ -231,6 +271,11 @@ function renderStatus(node) {
   });
   st.statusEl.textContent = lines.join("\n");
   st.statusEl.className = "od-wc-status" + (warn ? " od-wc-line-warn" : "");
+  if (st.modeHint) {
+    st.modeHint.textContent = pickModeHint(pickModeOf(node), {
+      lineIndex: wv(node, "line_index", 1),
+    });
+  }
 }
 
 // —— 统计（去抖 + 过期丢弃 + 超时下限）——
@@ -247,12 +292,10 @@ async function requestCount(node, timeoutMs = COUNT_TIMEOUT) {
   const mySeq = ++st.countSeq;
   const body = {
     template: wv(node, "template", ""),
-    wildcard_dir: wv(node, "wildcard_dir", ""),
-    wildcard_file: wv(node, "wildcard_file", "（整个目录）"),
     max_depth: wv(node, "max_depth", 64),
     pick_mode: pickModeOf(node),
     batch_source: wv(node, "batch_source", "按行"),
-    max_tasks: wv(node, "max_tasks", 100),
+    max_tasks: wv(node, "max_tasks", 20),
     state_key: Number(wv(node, "state_key", node.id)) || 0,
   };
   const ac = typeof AbortController === "function" ? new AbortController() : null;
@@ -272,6 +315,8 @@ async function requestCount(node, timeoutMs = COUNT_TIMEOUT) {
     st.stat = {
       combo: d.combo_text,
       lines: d.lines,
+      refKey: d.ref_key || "",
+      refLines: d.ref_lines,
       files: d.files,
       batch: d.batch,
       warn: d.unknown ? "词库含循环引用，组合数无法精确统计" : "",
@@ -285,6 +330,7 @@ async function requestCount(node, timeoutMs = COUNT_TIMEOUT) {
       const nm = Array.isArray(dec.names) && dec.names.length ? `（${dec.names.join("、")}）` : "";
       st.stat.decWarn = `${badDec} 个词库按 GBK/latin-1 解码${nm}，如显示乱码请另存为 UTF-8`;
     }
+    resolvePreview(node);
   } catch (e) {
     clearTimeout(to);
     if (mySeq !== st.countSeq) return;
@@ -312,24 +358,7 @@ function setWidgetValue(node, name, value) {
   return true;
 }
 
-// 选好词库文件后自动填 __文件名__（模板为空、或仍是上次自动填的那条时才动）
-function applyAutoTemplate(node) {
-  const tw = widgetOf(node, "template");
-  const fw = widgetOf(node, "wildcard_file");
-  if (!tw || !fw) return false;
-  node.properties = node.properties || {};
-  const res = autoTemplateRef({
-    template: tw.value,
-    prevAuto: node.properties.odWcAutoTpl,
-    file: fw.value,
-  });
-  if (!res) return false;
-  setWidgetValue(node, "template", res.template);
-  node.properties.odWcAutoTpl = res.auto || "";
-  return true;
-}
-
-// —— 词库清单刷新（刷新词库按钮 / 切换目录）——
+// —— 词库清单刷新（刷新词库按钮 / 节点创建）——
 async function refreshDirs(node, force, silent) {
   const st = node._odWc;
   if (!st) return;
@@ -337,16 +366,13 @@ async function refreshDirs(node, force, silent) {
     const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/dirs?refresh=${force ? 1 : 0}`);
     if (!r.ok) throw new Error(String(r.status));
     const d = await r.json();
-    if (Array.isArray(d?.dirs) && d.dirs.length) {
-      setWidgetOptions(node, "wildcard_dir", d.dirs);
-      st.stat.files = d.file_count;
-    }
+    if (Array.isArray(d?.dirs) && d.dirs.length) st.stat.files = d.file_count;
     if (Array.isArray(d?.lora_dirs)) {
       setWidgetOptions(node, "lora_dir", ["（全部）"].concat(d.lora_dirs));
     }
     // 配置了但当前不存在的词库根（路径写错 / 目录被删 / 移动硬盘没插）
     st.missingRoots = Array.isArray(d?.missing) ? d.missing : [];
-    await refreshFiles(node);
+    await refreshTree(node);
     await refreshLoraNames(node);
     if (!silent) node._odWc.last = force ? "已刷新词库清单" : "";
     scheduleCount(node, 0);
@@ -359,14 +385,68 @@ async function refreshDirs(node, force, silent) {
   }
 }
 
-async function refreshFiles(node) {
-  const dir = wv(node, "wildcard_dir", "");
+// —— 添加通配符：把选中项（文件或目录）追加成 __路径__ + ", "，累加不覆盖 ——
+function insertWildcard(node, path) {
+  const p = String(path || "").trim();
+  if (!p) return;
+  setWidgetValue(node, "template", appendWildcardRef(wv(node, "template", ""), p));
+  scheduleCount(node, 0);
+  renderStatus(node);
+}
+
+async function refreshTree(node) {
   try {
-    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/files?dir=${encodeURIComponent(dir)}`);
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/tree");
     if (!r.ok) return;
     const d = await r.json();
-    if (Array.isArray(d?.files) && d.files.length) setWidgetOptions(node, "wildcard_file", d.files);
+    const dirs = Array.isArray(d?.dirs) ? d.dirs : [];
+    const files = Array.isArray(d?.files) ? d.files : [];
+    // 目录叶子固定提供（整个目录当词库）；目录本身作为 combo 的树形分组头由前端自动生成
+    const mixed = buildAddOptions({ dirs, files, wholeDir: WHOLE_DIR });
+    setWidgetOptions(node, "add_wildcard", mixed);
+    // 记下选项，选完复位时用（重铺新数组触发 Vue 下拉重渲染回到空占位）
+    const st = node._odWc;
+    if (st) st.addWildcardOptions = mixed;
   } catch (_) {}
+}
+
+// —— 输出预览：只读解析（dry_run，不推进游标），显示第 1 条 + 总条数 ——
+async function resolvePreview(node) {
+  const st = node._odWc;
+  if (!st) return;
+  const mySeq = st.countSeq;
+  const body = {
+    template: wv(node, "template", ""),
+    pick_mode: pickModeOf(node),
+    seed: Number(wv(node, "seed", 0)) || 0,
+    max_tasks: wv(node, "max_tasks", 20),
+    batch_source: wv(node, "batch_source", "按行"),
+    line_index: wv(node, "line_index", 1),
+    state_key: Number(wv(node, "state_key", node.id)) || 0,
+    max_depth: wv(node, "max_depth", 64),
+    sequence_scope: wv(node, "sequence_scope", "仅词库行"),
+  };
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (mySeq !== st.countSeq) return;
+    if (!r.ok) throw new Error(String(r.status));
+    const d = await r.json();
+    if (!d?.ok) throw new Error(d?.error || "resolve");
+    const list = Array.isArray(d.text_list) ? d.text_list : [];
+    const el = st.previewBody;
+    if (!el) return;
+    if (list.length > 1) {
+      el.textContent = `${d.text || ""}\n（本批共 ${list.length} 条，仅显示第 1 条）`;
+    } else {
+      el.textContent = d.text || "（模板为空 / 未命中词库：用上面的「添加通配符」选一个词库）";
+    }
+  } catch (_) {
+    // 预览失败静默，不影响状态行
+  }
 }
 
 async function refreshLoraNames(node) {
@@ -376,8 +456,41 @@ async function refreshLoraNames(node) {
     const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/lora_names?dir=${encodeURIComponent(q)}`);
     if (!r.ok) return;
     const d = await r.json();
-    if (Array.isArray(d?.names)) setWidgetOptions(node, "lora_name", d.names);
+    if (!Array.isArray(d?.names)) return;
+    setWidgetOptions(node, "lora_name", d.names);
+    // 「添加到列表」与「LoRA 名称」同源（前端点选录入，清空占位放最前）
+    setWidgetOptions(node, "lora_add", [""].concat(d.names));
   } catch (_) {}
+}
+
+// 下拉点选 → 追加到「自定义 LoRA 列表」；重复项跳过并提示，追加后下拉复位到空便于连续点选
+function addCustomLora(node) {
+  const st = node._odWc;
+  if (st?.addingLora) return;
+  const v = wv(node, "lora_add", "");
+  if (!v) return;
+  if (st) st.addingLora = true;
+  try {
+    const res = appendCustomLora(wv(node, "lora_custom", ""), v);
+    if (res.added) {
+      setWidgetValue(node, "lora_custom", res.text);
+      if (st) st.last = `已添加到自定义列表：${res.name}`;
+      renderStatus(node);
+    } else if (res.reason === "dup") {
+      // LoRA 页看不到状态面板 → 走 toast；跳到第一页时才在状态行留痕
+      if (st) st.last = `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`;
+      toastMsg(node, `已在自定义列表里，跳过：${res.name}（想改权重先在文本框里删掉它）`, "warn");
+      renderStatus(node);
+    }
+    // 复位到空占位：写值 + 重铺选项（新数组）保证双引擎下拉都回到空
+    setWidgetValue(node, "lora_add", "");
+    const w = widgetOf(node, "lora_add");
+    if (w?.options) {
+      w.options.values = (Array.isArray(w.options.values) ? w.options.values : [""]).slice();
+    }
+  } finally {
+    if (st) st.addingLora = false;
+  }
 }
 
 async function resetRotation(node, btn) {
@@ -424,7 +537,7 @@ function flash(btn, text) {
 function setBusy(node, on) {
   const st = node._odWc;
   if (!st) return;
-  s.busy = !!on;
+  st.busy = !!on;
   for (const b of [...Array.from(st.btns?.children || []), ...Array.from(st.btns2?.children || [])]) {
     if (on) {
       if (!b.dataset.odWcLabel) b.dataset.odWcLabel = b.textContent;
@@ -440,7 +553,7 @@ function setBusy(node, on) {
 // —— 批量排队：逐条 POST /prompt（派发模式），支持中途精确清理 ——
 async function queueBatch(node, btn) {
   const st = node._odWc;
-  const rawPick = wv(node, "pick_mode", PICK_MODES[0]);
+  const rawPick = wv(node, "pick_mode", DEFAULT_PICK_MODE);
   const pick = pickModeOf(node);
   try {
     console.debug("[0daye/wc] queueBatch 点击", {
@@ -682,6 +795,21 @@ function makePanel() {
   ensureStyle();
   const root = document.createElement("div");
   root.className = "od-wc";
+  // 输出预览区：显示当前配置解析出的结果（不含 LoRA 标签）
+  const preview = document.createElement("div");
+  preview.className = "od-wc-preview";
+  const previewLabel = document.createElement("div");
+  previewLabel.className = "od-wc-preview-label";
+  previewLabel.textContent = "输出预览";
+  const previewBody = document.createElement("div");
+  previewBody.className = "od-wc-preview-body";
+  previewBody.textContent = "（改动后点「重新统计」查看解析结果）";
+  preview.appendChild(previewLabel);
+  preview.appendChild(previewBody);
+  // 取值方式说明：把「随机 / 固定 / 顺序 / 全部(批量)」用人话写出来，切换时即时更新
+  const modeHint = document.createElement("div");
+  modeHint.className = "od-wc-modehint";
+  modeHint.textContent = "";
   const status = document.createElement("div");
   status.className = "od-wc-status";
   status.textContent = "（状态加载中…）";
@@ -690,10 +818,12 @@ function makePanel() {
   const grip = document.createElement("div");
   grip.className = "od-wc-grip";
   grip.title = "拖拽调整面板高度";
+  root.appendChild(preview);
+  root.appendChild(modeHint);
   root.appendChild(status);
   root.appendChild(btns);
   root.appendChild(grip);
-  return { root, status, btns, grip };
+  return { root, status, btns, grip, preview, previewBody, modeHint };
 }
 
 function makeBtn(label, tip, danger) {
@@ -772,20 +902,33 @@ function setWidgetTabHidden(node, w, hidden) {
       canvas: s.canvas ?? "shown",
       vueNode: s.vueNode ?? "shown",
       panel: s.panel ?? "shown",
+      // options.surfaces 也要记原值：Nodes 2.0 一旦 options 变动就会按它重算可见性
+      optSurfaces: w?.options?.surfaces ? { ...w.options.surfaces } : null,
     });
   }
   const vis = w._visibility || (w._visibility = {});
   vis.surfaces = vis.surfaces || {};
+  // 双写：_visibility 是可见性判定的即时状态，options.surfaces 是 Nodes 2.0 重算时的依据。
+  // 只写 _visibility 时，任何一次 options 改动（如 setWidgetOptions 换下拉选项）都会让控件「复活」。
   if (hidden) {
     vis.surfaces.canvas = "never";
     vis.surfaces.vueNode = "never";
     vis.surfaces.panel = "never";
+    try {
+      if (w.options) w.options.surfaces = { canvas: "shown", vueNode: "never", panel: "never" };
+    } catch (_) {}
     node._odWcTabHidden?.add(w);
   } else {
     const o = map.get(w);
     vis.surfaces.canvas = o.canvas;
     vis.surfaces.vueNode = o.vueNode;
     vis.surfaces.panel = o.panel;
+    try {
+      if (w.options) {
+        if (o.optSurfaces) w.options.surfaces = { ...o.optSurfaces };
+        else delete w.options.surfaces;
+      }
+    } catch (_) {}
     node._odWcTabHidden?.delete(w);
   }
 }
@@ -826,10 +969,15 @@ function applyTabPage(node, page) {
   node.properties = node.properties || {};
   node.properties[TAB_PROP] = tab;
   node._odWcTabHidden = node._odWcTabHidden || new Set();
+  // 「添加到列表」只在 LoRA 模式=自定义列表 时有意义 → 其它模式隐藏（不置灰：
+  // 置灰要动前端未公开的 widget.disabled，两套引擎表现不一致；隐藏复用已验证的 surfaces 双写）
+  const showAdd = showLoraAdd(wv(node, "lora_mode", "不使用"));
   for (const w of tabWidgets(node)) {
     const owner = pageOfWidget(w.name);
+    const modeHidden = w.name === "lora_add" && !showAdd;
     // 未登记的控件保持常显（宁可不分页，也不能把参数藏没）
-    const hidden = !!owner && owner !== tab && !widgetHasLink(node, w);
+    const hidden = (!widgetHasLink(node, w))
+      && ((!!owner && owner !== tab) || modeHidden);
     setWidgetTabHidden(node, w, hidden);
   }
   if (node._odWc) setPanelTabHidden(node, node._odWc, tab !== "main");
@@ -1059,10 +1207,9 @@ function batchStateOf(node) {
   };
 }
 
-// 指纹：模板 + 词库选择 + 种子 + 取值方式（暂停后改过就知道对不上）
+// 指纹：模板 + 种子 + 取值方式（暂停后改过就知道对不上）
 function batchFingerprint(node) {
-  const s = [wv(node, "template", ""), wv(node, "wildcard_dir", ""),
-             wv(node, "wildcard_file", ""), String(wv(node, "seed", "")),
+  const s = [wv(node, "template", ""), String(wv(node, "seed", "")),
              pickModeOf(node)].join("\u0001");
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -1328,6 +1475,8 @@ function attachPanelInner(node) {
   p.statusEl = p.status;
   node._odWc = p;
 
+  refreshTree(node);
+
   const widget = node.addDOMWidget("0daye_wcpanel", "wcpanel", p.root, {
     serialize: false,
     hideOnZoom: false,
@@ -1465,12 +1614,45 @@ function attachPanelInner(node) {
   updateBatchUi(node);
 }
 
+// 「提示词模板」多行输入框默认只有 2 行高（前端 textareaFloor 的下限）→ 用前端 measureWidget
+// 认的 computeLayoutSize 把最小高度抬到 templateMinH()（growable 行），节点整体随之变高；
+// 用户拖高节点时文本区还能继续长，封顶 TEMPLATE_MAX_H。
+// 行高与前端 textareaFloor 完全同源：1.5 × Comfy.TextareaWidget.FontSize（默认 10 → 15px/行），
+// 所以「再矮 2 行」在任何字号设置下都是精确的 2 行；同时不低于前端下限，避免被前端顶回去造成回弹。
+function textareaLineH() {
+  let fs = 10;
+  try {
+    const n = Number(app?.ui?.settings?.getSettingValue?.("Comfy.TextareaWidget.FontSize"));
+    if (Number.isFinite(n) && n > 0) fs = n;
+  } catch (_) {}
+  return 1.5 * fs;
+}
+
+function templateMinH() {
+  const lineH = textareaLineH();
+  const floor = 24 + 2 * lineH + 8; // headerHeight + 2 行 + paddingBottom（前端 textareaMinHeight）
+  return Math.max(Math.round(floor), Math.round(TEMPLATE_MIN_H - TEMPLATE_CUT_LINES * lineH));
+}
+
+function enlargeTemplate(node) {
+  const w = widgetOf(node, "template");
+  if (!w || w._odWcTall) return;
+  w._odWcTall = true;
+  try {
+    Object.defineProperty(w, "computeLayoutSize", {
+      configurable: true,
+      value: () => ({ minHeight: templateMinH(), maxHeight: TEMPLATE_MAX_H, minWidth: 1 }),
+    });
+  } catch (_) {}
+}
+
 // 值变化 → 去抖重新统计（多行文本框没有稳定回调，仍靠按钮兜底）
 function hookWidgets(node) {
   if (node._odWcHooked) return;
   node._odWcHooked = true;
-  for (const nm of ["template", "wildcard_dir", "wildcard_file", "pick_mode",
-                    "batch_source", "max_tasks", "max_depth", "lora_mode", "lora_dir"]) {
+  enlargeTemplate(node);
+  for (const nm of ["template", "add_wildcard", "pick_mode", "lora_add",
+                    "batch_source", "line_index", "max_tasks", "max_depth", "lora_mode", "lora_dir"]) {
     const w = widgetOf(node, nm);
     if (!w || w._odWcWrapped) continue;
     w._odWcWrapped = true;
@@ -1478,16 +1660,42 @@ function hookWidgets(node) {
     w.callback = function () {
       const r = typeof orig === "function" ? orig.apply(this, arguments) : undefined;
       try {
-        if (nm === "wildcard_dir") {
-          // 换目录会刷新文件清单（可能连带换掉 wildcard_file 的值）→ 之后再自动填模板
-          refreshFiles(node).then(() => {
-            if (applyAutoTemplate(node)) scheduleCount(node, 0);
-          });
+        if (nm === "add_wildcard") {
+          // 目录树下拉：选中即插入 __路径__ + 逗号，再跳回空占位；本身就是「写模板」动作，
+          // 下面通用统计会重复触发，直接在这里走完插入与复位后返回。
+          const st = node._odWc;
+          if (st?.addingWildcard) return r;
+          const v = wv(node, "add_wildcard", "");
+          if (v) {
+            const suffix = "/" + WHOLE_DIR;
+            const path = v.endsWith(suffix) ? v.slice(0, -suffix.length) : v;
+            insertWildcard(node, path);
+            // 复位到空占位：写值 + 重铺选项（新数组）保证双引擎下拉都回到空
+            if (st) st.addingWildcard = true;
+            try {
+              setWidgetValue(node, "add_wildcard", "");
+              const w = widgetOf(node, "add_wildcard");
+              if (w?.options) w.options.values = (st?.addWildcardOptions || [""]).slice();
+            } finally { if (st) st.addingWildcard = false; }
+          }
+          return r;
         }
-        if (nm === "wildcard_file") applyAutoTemplate(node);
+        if (nm === "lora_add") {
+          // 录入下拉：点一项就追加到「自定义 LoRA 列表」并复位，下面通用统计会重复触发，直接返回
+          addCustomLora(node);
+          return r;
+        }
         scheduleCount(node);
         renderStatus(node);
         if (nm === "lora_dir") refreshLoraNames(node);
+        // LoRA 模式变化要重算可见性（「添加到列表」只在自定义列表模式下显示），
+        // 并重新套一次页高：刚显示的控件会把节点撑高，不能让它压到面板底下
+        if (nm === "lora_mode") {
+          const page = currentPageId(node.properties);
+          applyTabPage(node, page);
+          applyPageSize(node, page);
+          refreshLoraNames(node);
+        }
       } catch (_) {}
       return r;
     };

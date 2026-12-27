@@ -1,6 +1,8 @@
 // 文本缓存节点历史面板 —— comfy_0DAYE
-// 节点体内「历史记录」区域：最近 50 条，每条 = 序号 + 截断文本 + 复制/回填双按钮；
+// 节点体内「历史记录」区域：条数由节点参数 history_max 决定（默认 100，可调 1–1000），
+// 面板每屏 100 条分页（上一页/下一页 + 页码/总数），每条 = 序号 + 截断文本 + 加入/复制/回填三按钮；
 // 悬停弹出完整文本；执行完成后自动刷新；history_key=-1 时写入当前节点实例 id 实现自动隔离。
+// 分页纯展示：不改变条目编号（history_index 仍索引完整历史列表的第 N 条），也不改三个按钮对具体条目的行为。
 // 面板高度由底部手柄单独调节（p.h，默认 160px，随工作流持久化在 node.properties.odPanelH）。
 // 关键机制（勿改坏）——两套引擎两套布局体系，面板「固定高度」的实现完全不同（详见 attachPanel）：
 //   LiteGraph：_arrangeWidgets/distributeSpace 在「有 computeLayoutSize 的 widget」间均分富余高度
@@ -16,6 +18,20 @@
 // text / override_text 均走新前端原生渲染：text 为纯连线端口（force_input，无文本框）。
 import { app } from "../../../scripts/app.js";
 import { isVueNodes, collapseFit, installCollapseFit, onEngineSwitch, installPanelResync } from "./od_engine.js";
+import {
+  DEFAULT_HISTORY_MAX,
+  MAX_HISTORY_MAX,
+  ROWS_PER_PAGE,
+  BTN_LABELS,
+  BTN_TIPS,
+  PAGE_LABELS,
+  normHistoryMax,
+  historyIndexMax,
+  emptyHistoryText,
+  pageSlice,
+  pageLabel,
+  appendResultText,
+} from "./text_cache_core.js";
 
 const NODE_NAME = "TextCacheWithHistory";
 const PANEL_H = 170; // 默认面板高度（px）
@@ -52,6 +68,10 @@ div.dom-widget:has(> .od-hp){grid-column:1 / -1;min-width:0;}
     .od-hp-btn{flex:none;border:1px solid #4a4a55;background:#26262d;color:#cfcfd6;
       border-radius:3px;padding:0 5px;font-size:11px;cursor:pointer;height:18px;line-height:16px;}
     .od-hp-btn:hover{border-color:#7a7a88;background:#33333c;}
+    .od-hp-btn:disabled{opacity:.45;cursor:default;}
+    .od-hp-pager{flex:none;display:none;align-items:center;justify-content:center;gap:6px;
+      padding:1px 0 0;}
+    .od-hp-pageinfo{color:#8a8f98;font-size:11px;min-width:110px;text-align:center;}
     .od-hp-tip{position:fixed;z-index:9999;max-width:520px;white-space:pre-wrap;word-break:break-word;
       background:#0f0f13;border:1px solid #55555f;color:#e6e6ee;font-size:12px;line-height:1.5;
       padding:6px 8px;border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,.5);pointer-events:none;}
@@ -163,17 +183,34 @@ function makePanel() {
   header.appendChild(clearHistBtn);
   const list = document.createElement("div");
   list.className = "od-hp-list";
+  // 分页条（每屏 ROWS_PER_PAGE 条）：上限 1000 时 DOM 只渲染 100 行，滚动不会变钝
+  const pager = document.createElement("div");
+  pager.className = "od-hp-pager";
+  const btnPrev = makeBtn(PAGE_LABELS.prev);
+  btnPrev.title = `查看更新的一屏（每屏最多 ${ROWS_PER_PAGE} 条）`;
+  const pageInfo = document.createElement("span");
+  pageInfo.className = "od-hp-pageinfo";
+  const btnNext = makeBtn(PAGE_LABELS.next);
+  btnNext.title = `查看更早的一屏（每屏最多 ${ROWS_PER_PAGE} 条）`;
+  pager.appendChild(btnPrev);
+  pager.appendChild(pageInfo);
+  pager.appendChild(btnNext);
   const grip = document.createElement("div");
   grip.className = "od-hp-grip";
   grip.title = "拖拽调整面板高度";
   root.appendChild(header);
   root.appendChild(list);
+  root.appendChild(pager);
   root.appendChild(grip);
   const tip = document.createElement("div");
   tip.className = "od-hp-tip";
   tip.style.display = "none";
   document.body.appendChild(tip);
-  return { root, list, grip, tip, clearTopBtn, clearBottomBtn, clearHistBtn };
+  return {
+    root, list, grip, tip, pager, btnPrev, btnNext, pageInfo,
+    clearTopBtn, clearBottomBtn, clearHistBtn,
+    entries: [], page: 0, renderedPage: 0,
+  };
 }
 
 // —— 面板底部手柄：单独拖拽调整面板高度 ——
@@ -318,41 +355,68 @@ function attachPanel(node) {
     ev.stopPropagation();
     clearHistory(node, p.clearHistBtn);
   });
+  p.btnPrev.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setPage(node, p.page - 1);
+  });
+  p.btnNext.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setPage(node, p.page + 1);
+  });
 
+  hookHistoryMax(node); // history_max 改动后即时收紧 history_index 上限与空态文案
   updatePanel(node, []);
+  applyHistoryMaxBound(node);
   refreshHistory(node); // 持久化历史：新建/加载后直接恢复显示（无需先执行一次）
 }
 
 // —— 渲染 ——
+// entries 是完整历史（后端编号原样保留），只渲染当前页；翻页不重新请求后端、不改任何条目值。
 function updatePanel(node, entries) {
   const p = node._odHp;
   if (!p) return;
+  p.entries = Array.isArray(entries) ? entries : [];
+  const view = pageSlice(p.entries, p.page, ROWS_PER_PAGE);
+  const pageChanged = view.page !== p.renderedPage;
+  p.page = view.page;
+  p.renderedPage = view.page;
   p.list.textContent = "";
-  if (!entries.length) {
+  if (!view.total) {
     const e = document.createElement("div");
     e.className = "od-hp-empty";
-    e.textContent = "（暂无历史：运行一次后自动显示；最多 50 条，悬停看全文）";
+    e.textContent = emptyHistoryText(historyMaxOf(node));
     p.list.appendChild(e);
+    p.pager.style.display = "none";
     return;
   }
-  for (const ent of entries) {
+  if (pageChanged) p.list.scrollTop = 0;
+  for (const ent of view.items) {
     const row = document.createElement("div");
     row.className = "od-hp-row";
 
     const num = document.createElement("span");
     num.className = "od-hp-num";
-    num.textContent = `#${ent.index}`;
+    num.textContent = `#${ent.index}`; // 后端完整历史里的编号，分页不改变它
 
     const txt = document.createElement("span");
     txt.className = "od-hp-txt";
     txt.textContent = brief(ent.text, ROW_BRIEF_MAX);
 
-    const btnC = makeBtn("复制");
+    // 「加入」放在「复制」前面：把该条追加到节点参数指定的 txt（追加不覆盖、已存在跳过）
+    const btnA = makeBtn(BTN_LABELS.append);
+    btnA.title = BTN_TIPS.append;
+    btnA.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      appendEntry(node, ent.text, btnA);
+    });
+    const btnC = makeBtn(BTN_LABELS.copy);
+    btnC.title = BTN_TIPS.copy;
     btnC.addEventListener("click", (ev) => {
       ev.stopPropagation();
       copyText(ent.text, btnC);
     });
-    const btnF = makeBtn("回填");
+    const btnF = makeBtn(BTN_LABELS.fill);
+    btnF.title = BTN_TIPS.fill;
     btnF.addEventListener("click", (ev) => {
       ev.stopPropagation();
       fillManual(node, ent.text, btnF);
@@ -360,6 +424,7 @@ function updatePanel(node, entries) {
 
     row.appendChild(num);
     row.appendChild(txt);
+    row.appendChild(btnA);
     row.appendChild(btnC);
     row.appendChild(btnF);
 
@@ -370,6 +435,71 @@ function updatePanel(node, entries) {
 
     p.list.appendChild(row);
   }
+  // 分页条：页码 + 总页数 + 总条数（条目少于一屏时按钮不可点，信息仍显示）
+  p.pageInfo.textContent = pageLabel(view.page, view.pages, view.total);
+  p.btnPrev.disabled = view.page <= 0;
+  p.btnNext.disabled = view.page >= view.pages - 1;
+  p.pager.style.display = "flex";
+}
+
+// 翻页：仅重渲染当前页（entries 已在内存里，不触发后端请求）
+function setPage(node, page) {
+  const p = node._odHp;
+  if (!p) return;
+  const view = pageSlice(p.entries || [], page, ROWS_PER_PAGE);
+  if (view.page === p.page) return;
+  p.page = view.page;
+  updatePanel(node, p.entries);
+}
+
+// 本节点历史上限（后端 history_max，默认 100，可调 1–1000）
+function historyMaxOf(node) {
+  const w = node.widgets?.find((x) => x.name === "history_max");
+  return normHistoryMax(w ? w.value : DEFAULT_HISTORY_MAX);
+}
+
+// history_index 的动态上限：跟随 history_max（history_max 调小后旧值一并被钳到上限内）。
+// 静态 schema 只能给 MAX_HISTORY_MAX-1（定义期拿不到工作流控件值），这里补上真正的动态上限。
+function applyHistoryMaxBound(node) {
+  const cap = historyMaxOf(node);
+  const hw = node.widgets?.find((x) => x.name === "history_max");
+  if (hw) {
+    hw.options = hw.options || {};
+    if (hw.options.min !== 1) hw.options.min = 1;
+    if (hw.options.max !== MAX_HISTORY_MAX) hw.options.max = MAX_HISTORY_MAX;
+  }
+  const iw = node.widgets?.find((x) => x.name === "history_index");
+  if (iw) {
+    const want = historyIndexMax(cap);
+    iw.options = iw.options || {};
+    if (iw.options.min !== 0) iw.options.min = 0;
+    if (iw.options.max !== want) iw.options.max = want;
+    const val = Number(iw.value);
+    const fixed = Number.isFinite(val) ? Math.max(0, Math.min(want, val)) : 0;
+    if (Number(iw.value) !== fixed) {
+      iw.value = fixed;
+      if (typeof iw.callback === "function") {
+        try { iw.callback(fixed); } catch (_) {}
+      }
+      try { node.setDirtyCanvas?.(true, true); } catch (_) {}
+    }
+  }
+  // 空面板文案里的「最多 N 条」跟随 history_max（有内容时不动列表，避免打断操作）
+  const p = node._odHp;
+  if (p && !(p.entries && p.entries.length)) updatePanel(node, []);
+}
+
+// history_max 控件改动 → 立即重算 history_index 上限。包装原 callback（可链式，幂等）
+function hookHistoryMax(node) {
+  const hw = node.widgets?.find((w) => w.name === "history_max");
+  if (!hw || hw._odTcMaxHooked) return;
+  hw._odTcMaxHooked = true;
+  const prev = hw.callback;
+  hw.callback = function () {
+    const r = typeof prev === "function" ? prev.apply(this, arguments) : undefined;
+    try { applyHistoryMaxBound(node); } catch (_) {}
+    return r;
+  };
 }
 
 function brief(s, n) {
@@ -385,11 +515,14 @@ function makeBtn(label) {
   return b;
 }
 
-function flash(btn, text) {
-  const old = btn.textContent;
+function flash(btn, text, tip) {
+  const oldText = btn.textContent;
+  const oldTip = btn.title;
   btn.textContent = text;
+  if (tip) btn.title = tip;
   setTimeout(() => {
-    btn.textContent = old;
+    btn.textContent = oldText;
+    if (tip) btn.title = oldTip;
   }, 900);
 }
 
@@ -409,6 +542,43 @@ async function copyText(txt, btn) {
     document.body.removeChild(ta);
   }
   flash(btn, "已复制");
+}
+
+// 「加入」：把该条历史文本追加到节点参数 append_txt_path 指定的 txt。
+// 后端负责路径解析（绝对/相对 output/%ENV%）、自动建文件、按行去重（忽略首尾空白）、
+// 追加不覆盖与各类错误；前端只负责取路径、发请求、按返回状态给明确提示（错误一律弹窗，不静默失败）。
+async function appendEntry(node, text, btn) {
+  const pw = node.widgets?.find((w) => w.name === "append_txt_path");
+  const path = pw ? String(pw.value ?? "").trim() : "";
+  if (!path) {
+    const ui = appendResultText(
+      "error",
+      "未填写路径：请先在节点参数「加入文件路径」中填写要追加的 txt 文件",
+    );
+    flash(btn, "请先填路径", ui.detail);
+    window.alert(ui.text);
+    return;
+  }
+  let resp = null;
+  btn.disabled = true;
+  try {
+    const r = await app.api.fetchApi("/comfy_0DAYE/text_cache/append", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, text }),
+    });
+    const d = await r.json().catch(() => null);
+    resp = d && d.status
+      ? d
+      : { status: "error", message: `后端返回异常（HTTP ${r.status}），请确认插件版本已重启生效` };
+  } catch (e) {
+    resp = { status: "error", message: `无法连接后端：${e?.message || e}` };
+  } finally {
+    btn.disabled = false;
+  }
+  const ui = appendResultText(resp.status, resp.message);
+  flash(btn, ui.text, ui.detail);
+  if (ui.mode === "alert") window.alert(ui.text);
 }
 
 // 回填：写入 override_text，并确保 mode=自动（自动下 override_text 优先级最高，输出即生效）
@@ -565,9 +735,9 @@ function syncHistoryIndex(node, val) {
 //             「画得出但点不动」（绘制不走可见性判定，命中测试走）。
 // deriveWidgetSurfaces 的 canvas 面只读顶层 w.advanced（不读 options.advanced），
 // 故不动 _visibility.surfaces.canvas 时旧版天然平铺可点，与「LiteGraph 全平铺零副作用」一致。
-// 与后端 advanced=True 清单保持一致：mode、history_key、history_index。
-// prefix 已退出高级区（常显；prefix_switch 只管后端是否拼接）。
-const ADV_WIDGETS = ["mode", "history_key", "history_index"];
+// 与后端 advanced=True 清单保持一致：mode、history_key、history_index、history_max
+// （append_txt_path 保持常显：面板「加入」按钮要随时能改目标文件）。
+const ADV_WIDGETS = ["mode", "history_key", "history_index", "history_max"];
 function applyAdvancedFallback(node) {
   for (const nm of ADV_WIDGETS) {
     const w = node.widgets?.find((x) => x.name === nm);
@@ -739,6 +909,8 @@ app.registerExtension({
       if (this._odHp) applyPanelRootH(this._odHp);
       installPosSync(this); // 幂等；兼兜引擎现场切换伴随的节点重建
       applyAdvancedFallback(this);
+      hookHistoryMax(this); // 幂等；history_index 上限始终跟随当前 history_max
+      applyHistoryMaxBound(this);
       installCollapseFit(this); // 幂等；兼兜引擎现场切换伴随的节点重建
       return ra;
     };
@@ -756,6 +928,8 @@ app.registerExtension({
       applyAdvancedFallback(this);
       installPosSync(this); // 加载后按当前 DOM 重测连线端点（幂等）
       installCollapseFit(this); // 只装访问器不收缩：加载节点尊重保存尺寸，后续手动折叠才收缩
+      hookHistoryMax(this); // 加载后 history_max 值已就位，补装钩子并收紧 history_index 上限
+      applyHistoryMaxBound(this);
       refreshHistory(this); // configure 后 widget 值（含 history_key）已就位，再拉一次历史
       return rc;
     };

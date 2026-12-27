@@ -12,24 +12,6 @@ from . import wildcard_engine as engine
 LORA_ALL = "（全部）"
 
 
-def _dir_options():
-    try:
-        opts = engine.list_dirs()
-    except Exception:
-        opts = []
-    # 兜底：一个根都没有时用默认词库根的真实文件夹名（空根不参与清单，所以只能这样取）
-    return opts or [engine._default_label(engine._USER_WILDCARD_DIR)]
-
-
-def _file_options():
-    try:
-        dirs = engine.list_dirs()
-        opts = engine.list_files(dirs[0]) if dirs else []
-    except Exception:
-        opts = []
-    return opts or [engine.WHOLE_DIR]
-
-
 def _lora_dir_options():
     try:
         opts = engine.lora_dirs()
@@ -43,8 +25,6 @@ class TextWildcardProcessor(io.ComfyNode):
 
     @classmethod
     def define_schema(cls):
-        dirs = _dir_options()
-        files = _file_options()
         lora_dirs = _lora_dir_options()
         lora_list = [""] + engine.lora_names_in("")
         return io.Schema(
@@ -62,42 +42,34 @@ class TextWildcardProcessor(io.ComfyNode):
                         "3#__词库名__ 一次抽 3 行、__*/名字__ 与 __*关键*__ 按通配符找词库；"
                         "转义用 \\{ \\} \\| \\: \\$ \\# \\_ \\\\。\n"
                         "注意：不支持嵌套花括号（{a|{b|c}} 按纯文本保留）；"
-                        "模板完全留空时，会把下面选的「词库目录 + 词库文件」当成引用（等于自动填 __文件名__），"
-                        "敲了空格就不算空。"
+                        "选词库请用上面的「添加通配符」目录树（会往这里追加 __路径__, ）。"
+                        "模板完全留空时不输出（先在上面选一个词库）。"
                     ),
                 ),
                 io.Combo.Input(
-                    "wildcard_dir",
-                    options=dirs,
-                    default=dirs[0],
+                    "add_wildcard",
+                    options=[""],
+                    default="",
                     tooltip=(
-                        "词库的分组（就是词库目录）。可选值来自：默认词库目录 user/0DAYE/wildcards、"
-                        "插件自带的 wildcards、以及 wildcard_roots.txt 里登记的每个路径。\n"
-                        "分组名默认用真实文件夹名，只有你在配置里写了「标签 | 路径」时才用标签；"
-                        "目录里没有任何词库文件（只剩说明/示例）时不会出现在这里。\n"
-                        "注意：有子目录的根显示成「根/（整个目录）」，选它就是整个根；"
-                        "换目录后「词库文件」会刷新，但模板里已经写下的 __旧词库名__ 不会自动跟着改。"
-                    ),
-                ),
-                io.Combo.Input(
-                    "wildcard_file",
-                    options=files,
-                    default=files[0],
-                    tooltip=(
-                        "当前分组下的词库文件。作用有两处：状态行显示行数、"
-                        "「全部(批量) + 按行」时逐行取用的数据源；选「（整个目录）」表示整个目录。\n"
-                        "注意：模板里的 __词库名__ 引用不看这个下拉（只按名字解析）；"
-                        "只有模板完全留空时，这里选的文件才会被当成引用。"
+                        "添加通配符：点开是一个「目录树」下拉，目录和文件混在同一棵树上。"
+                        "选一个文件 → 往「提示词模板」末尾追加 __文件路径__；"
+                        "选一个目录（树里带「/（整个目录）」后缀的叶子）→ 追加 __目录路径__"
+                        "（等于从该目录递归随机取一个文件），都会自动加一个逗号，可连续添加多个。\n"
+                        "注意：它只是往模板里写引用的快捷方式，本身不参与执行，选完自动跳回空；"
+                        "真正生效的仍是模板里写下的 __路径__ 写法。"
                     ),
                 ),
                 io.Combo.Input(
                     "pick_mode",
                     options=["随机", "顺序", "固定", "全部(批量)", "逐行推进"],
-                    default="随机",
+                    default="全部(批量)",
                     tooltip=(
-                        "取值方式。随机=按种子抽；顺序=每次取下一行并记住位置（重启接着来）；"
-                        "固定=永远取「固定序号」那一行；全部(批量)=一次输出多条（见「批量来源」）；"
-                        "逐行推进=每次只输出 1 条、位置 +1。\n"
+                        "取值方式（默认「全部(批量)」；面板「输出预览」下方会常驻一行当前说明）：\n"
+                        "随机=每次按种子从词库随机抽 1 行（同种子同结果）；"
+                        "顺序=每次取下一行并记住进度（重启接着来）；"
+                        "固定=永远取「固定序号」那一行；"
+                        "全部(批量)=一次输出多条（按行/按组合，见「批量来源」，条数 = min(引用行数, 最大任务数)）；"
+                        "逐行推进=与「顺序」等价，每次只输出 1 条并推进 1 行。\n"
                         "注意：顺序/逐行推进的进度记在「状态键」上（复制节点会换新键）；"
                         "固定模式不看种子；全部(批量) 会被「最大任务数」截断。"
                     ),
@@ -117,11 +89,12 @@ class TextWildcardProcessor(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "max_tasks",
-                    default=100,
+                    default=20,
                     min=1,
                     max=1000,
                     tooltip=(
-                        "单次执行最多产出多少条（1~1000）。对「全部(批量)」与面板「批量排队」的条数生效。\n"
+                        "单次执行最多产出多少条（1~1000，默认 20）。对「全部(批量)」与面板「批量排队」的条数生效："
+                        "条数 = min(该引用行数, 这个值)。\n"
                         "注意：随机 / 顺序 / 固定 / 逐行推进本来就只出 1 条，这个值对它们无效；"
                         "超出上限的部分会被丢弃并在报告里说明。"
                     ),
@@ -186,13 +159,16 @@ class TextWildcardProcessor(io.ComfyNode):
                 ),
                 io.Combo.Input(
                     "lora_mode",
-                    options=["不使用", "固定", "目录随机", "目录批量", "目录轮转"],
+                    options=["不使用", "固定", "目录随机", "目录批量", "目录轮转", "自定义列表"],
                     default="不使用",
                     tooltip=(
                         "LoRA 怎么挂。不使用=不挂；固定=只用「LoRA 名称」；"
                         "目录随机=每条任务从目录里随机抽；目录批量=整批共用同一组；"
-                        "目录轮转=每执行一次换一组（进度持久化，重启接着轮）。\n"
-                        "注意：固定模式下目录与数量都不生效；目录里 LoRA 不够时会按实际数量挂。"
+                        "目录轮转=每执行一次换一组（进度持久化，重启接着轮）；"
+                        "自定义列表=只挂「自定义 LoRA 列表」里写的那几个（目录与名称都不生效）。\n"
+                        "注意：固定模式下目录与数量都不生效；自定义列表模式下「LoRA 目录」「LoRA 名称」"
+                        "也不生效，改用「添加到列表」下拉 + 「自定义 LoRA 列表」文本框；"
+                        "目录里 LoRA 不够时会按实际数量挂。"
                     ),
                 ),
                 io.Int.Input(
@@ -225,7 +201,7 @@ class TextWildcardProcessor(io.ComfyNode):
                     default=LORA_ALL,
                     tooltip=(
                         "LoRA 目录（models/loras 下的子目录，含更深层），默认「（全部）」。\n"
-                        "注意：只限制随机 / 批量 / 轮转的候选范围，固定模式不看它；"
+                        "注意：只限制随机 / 批量 / 轮转的候选范围，固定模式与自定义列表模式都不看它；"
                         "换目录会刷新「LoRA 名称」清单，但不会清掉已经选好的名字。"
                     ),
                 ),
@@ -235,8 +211,8 @@ class TextWildcardProcessor(io.ComfyNode):
                     default="",
                     tooltip=(
                         "固定模式要挂的 LoRA（留空=不挂）。\n"
-                        "注意：只在 LoRA 模式=固定 时生效；清单来自当前「LoRA 目录」，"
-                        "换目录后已选名字如果不在新清单里，执行时按原名去找。"
+                        "注意：只在 LoRA 模式=固定 时生效（自定义列表模式改用下面的列表，不看这里）；"
+                        "清单来自当前「LoRA 目录」，换目录后已选名字如果不在新清单里，执行时按原名去找。"
                     ),
                 ),
                 io.Combo.Input(
@@ -324,9 +300,10 @@ class TextWildcardProcessor(io.ComfyNode):
                     step=0.05,
                     advanced=True,
                     tooltip=(
-                        "CLIP 权重：小于 0（默认 -1）表示不写，只输出 <lora:名字:权重>；"
-                        "大于等于 0 时输出 <lora:名字:权重:CLIP权重>。\n"
+                        "CLIP 权重：小于 0（默认 -1）表示不写，只输出 <lora:文件名:权重>；"
+                        "大于等于 0 时输出 <lora:文件名:权重:CLIP权重>。\n"
                         "注意：多数模型只认一个权重，随手填会让标签含义变成两段。"
+                        "标签里的名称只写文件名（不带子目录与扩展名）。"
                     ),
                 ),
                 io.String.Input(
@@ -417,6 +394,37 @@ class TextWildcardProcessor(io.ComfyNode):
                         "注意：同上，只针对本批；想保留现场排查就关掉它。"
                     ),
                 ),
+                # 自定义 LoRA 列表（LoRA 模式=自定义列表 时生效）：
+                # lora_add 是录入用下拉（点一项就把名字追加进 lora_custom），执行时完全不用它。
+                io.Combo.Input(
+                    "lora_add",
+                    options=list(lora_list),
+                    default="",
+                    tooltip=(
+                        "添加到列表：选项与「LoRA 名称」同源（models/loras 下的全部 LoRA，含子目录）。\n"
+                        "点一项就把它的相对路径按原写法追加到「自定义 LoRA 列表」，"
+                        "可连续点选，选完自动跳回空；已经在列表里的会跳过并提示（在文本框里删掉后可再加）。\n"
+                        "注意：它只是往文本框里写一行，本身不参与执行；"
+                        "只在 LoRA 模式=自定义列表 时显示。"
+                    ),
+                ),
+                io.String.Input(
+                    "lora_custom",
+                    multiline=True,
+                    default="",
+                    tooltip=(
+                        "自定义 LoRA 列表：一行（或逗号分隔）一个，写法 名字 或 名字:权重，例如\n"
+                        "anime/a.safetensors:0.8\n"
+                        "anime/sub/b.safetensors\n"
+                        "x.safetensors:1\n"
+                        "名字与「添加到列表」下拉同源：是相对 models/loras 的路径，带子目录、保留原扩展名"
+                        "（如 anime/a.safetensors），执行时按这个相对路径去找 LoRA；"
+                        "输出的 <lora:…> 标签只写文件名（去子目录、去扩展名）。\n"
+                        "注意：只在 LoRA 模式=自定义列表 时生效；写了 :权重 就以它为准，"
+                        "没写才按「权重模式」取；数量模式=固定 按顺序取前 N 个，范围随机 随机取 N 个不重复；"
+                        "列表为空=不挂 LoRA，名单里没找到的名字不会静默挂载，会写进报告。"
+                    ),
+                ),
             ],
             outputs=[
                 io.String.Output("text", display_name="text",
@@ -424,9 +432,12 @@ class TextWildcardProcessor(io.ComfyNode):
                 io.String.Output("text_list", display_name="text_list", is_output_list=True,
                                  tooltip="本批全部提示词（列表）。批量时下游按列表逐条执行；单条时只有 1 项。"),
                 io.String.Output("lora_list", display_name="lora_list", is_output_list=True,
-                                 tooltip="每条任务对应的 LoRA 标签串（列表），与提示词列表一一对应。想单独使用 LoRA 语法就接它。"),
+                                 tooltip="每条任务对应的 LoRA 标签串（列表），与提示词列表一一对应。"
+                                         "想单独使用 LoRA 语法就接它；标签只写文件名（<lora:文件名:权重>），"
+                                         "不带目录与扩展名，可直接进图片元数据。"),
                 io.String.Output("lora_syntax", display_name="lora_syntax",
-                                 tooltip="第一条任务的 LoRA 标签串（单个字符串），用于预览或拼进固定模板。"),
+                                 tooltip="第一条任务的 LoRA 标签串（单个字符串），用于预览或拼进固定模板。"
+                                         "同样只写文件名（<lora:文件名:权重>）。"),
                 io.String.Output("picked", display_name="picked",
                                  tooltip="本次命中的词库行摘要，只用来核对取到了什么（别接给模型）。"),
             ],
@@ -441,6 +452,13 @@ class TextWildcardProcessor(io.ComfyNode):
         )
 
     @classmethod
+    def validate_inputs(cls, add_wildcard=None):
+        """接管 add_wildcard 校验：它的选项是前端按 /wildcard/tree 动态填的目录树，
+        schema 里只有空串占位，内核按静态 options 做 "Value not in list" 校验会误伤。
+        """
+        return True
+
+    @classmethod
     def fingerprint_inputs(cls, **kwargs):
         """缓存指纹：顺序/逐行推进/批量/轮转随游标变化，其余随模板与词库文件变化。"""
         try:
@@ -449,11 +467,12 @@ class TextWildcardProcessor(io.ComfyNode):
             return float("NaN")
 
     @classmethod
-    def execute(cls, template="", wildcard_dir="", wildcard_file=engine.WHOLE_DIR,
-                pick_mode="随机", seed=0, max_tasks=100, batch_source="按行",
+    def execute(cls, template="", add_wildcard="",
+                pick_mode="全部(批量)", seed=0, max_tasks=20, batch_source="按行",
                 line_index=1, state_key=-1, max_depth=64, sequence_scope="仅词库行",
                 lora_mode="不使用", lora_count=1, lora_count_mode="固定",
                 lora_count_min=1, lora_count_max=1, lora_dir=LORA_ALL, lora_name="",
+                lora_custom="", lora_add="",
                 lora_weight_mode="固定", lora_weight=1.0, lora_weight_min=0.6,
                 lora_weight_max=1.0, lora_weights="", lora_weight_jitter=0.0,
                 lora_trigger_switch=True, lora_trigger_pos="段首",
@@ -463,17 +482,14 @@ class TextWildcardProcessor(io.ComfyNode):
                 dispatch_cursor=-1, auto_clean_stop=True, auto_clean_error=True):
         if lora_dir == LORA_ALL:
             lora_dir = ""
-        if wildcard_file is None:
-            wildcard_file = engine.WHOLE_DIR
 
         res = engine.run_node(
-            template=template, wildcard_dir=wildcard_dir or "",
-            wildcard_file=wildcard_file, pick_mode=pick_mode, seed=seed,
+            template=template, pick_mode=pick_mode, seed=seed,
             max_tasks=max_tasks, batch_source=batch_source, line_index=line_index,
             state_key=state_key, max_depth=max_depth, sequence_scope=sequence_scope,
             lora_mode=lora_mode, lora_count=lora_count, lora_count_mode=lora_count_mode,
             lora_count_min=lora_count_min, lora_count_max=lora_count_max,
-            lora_dir=lora_dir, lora_name=lora_name,
+            lora_dir=lora_dir, lora_name=lora_name, lora_custom=lora_custom,
             lora_weight_mode=lora_weight_mode, lora_weight=lora_weight,
             lora_weight_min=lora_weight_min, lora_weight_max=lora_weight_max,
             lora_weights=lora_weights, lora_weight_jitter=lora_weight_jitter,

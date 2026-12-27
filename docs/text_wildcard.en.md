@@ -12,9 +12,9 @@ A tab bar inside the node; each tab remembers its own height (saved with the wor
 
 | Tab | Contents |
 |---|---|
-| 词库与取值 (default) | template, word-list dir, word-list file, pick mode, seed (with generate control), max tasks; below it the status panel and the 8 buttons |
-| LoRA | LoRA mode, count and count mode, min/max count, LoRA dir, LoRA name, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger position/layout/separator, manual trigger words, dynamic trigger port, LoRA seed offset |
+| 词库与取值 (default) | template, add-wildcard tree, pick mode, seed (with generate control), max tasks; below it the status panel and 11 buttons (8 in the main row + a pause/resume/abandon row) |
 | 高级与派发 | max depth, sequence scope, batch source, fixed line index, state key, CLIP weight, dispatch index, dispatch cursor, dispatch mode, clean-on-stop, clean-on-error |
+| LoRA | LoRA mode, count and count mode, min/max count, LoRA dir, LoRA name, add-to-list dropdown, custom LoRA list, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger position/layout/separator, manual trigger words, dynamic trigger port, LoRA seed offset |
 
 Widgets converted into input sockets stay visible on every tab (otherwise the link endpoint would vanish); hidden widgets keep their values and serialize normally.
 Hover a tab to see what it holds.
@@ -31,6 +31,7 @@ Hover a tab to see what it holds.
 | `{1-100}` | Numeric range (inclusive, step 1, integer output) |
 | `{1.0-2.0:0.1}` | Numeric range (step 0.1, printed with the step's decimals) |
 | `__key__` | Reference a wildcard file, pick one line |
+| `__dir__` | Reference a directory, pick one file from it (recursively) |
 | `3#__key__` | Draw 3 distinct lines (`P(n,3)` permutations) |
 | `__*/name__` | The wildcard named `name` under any subdirectory |
 | `__*pat*__` | fnmatch-style match against file names / relative paths |
@@ -47,7 +48,7 @@ Wildcard file rules:
 
 ## Word list roots
 
-Scanned automatically (the `wildcard_dir` dropdown lists root label + every subdirectory):
+Scanned automatically (the 添加通配符 tree dropdown lists every directory and file as a root-relative path, directories as `…/（整个目录）` leaves):
 
 1. `ComfyUI/user/0DAYE/wildcards` (created on demand) — put your own lists here; survives plugin updates.
 2. `wildcards/` inside the plugin folder (shipped with the plugin and created on demand; `example/示例词库.txt` shows the syntax).
@@ -72,7 +73,7 @@ A root that has subdirectories is listed as **`root/（整个目录）`** plus i
 - `Impact/…` (including `Impact/（整个目录）`): impact directories are no longer read, but the node strips `Impact/` and looks for a directory with the **same relative path** inside the remaining roots (`Impact/samples` → `samples` under one of your roots); if that fails it retries by list file name. On a hit it resolves normally and the status line / report states "原 Impact 词库已不再读取；已按相对路径（或文件名）在现有词库根里找到：…". With no hit you get an explicit "register it in wildcard_roots.txt" hint instead of a silent empty string.
 - If you named one of your own roots `Impact`, it resolves as a normal root and no hint is emitted.
 
-**Picking a 词库文件 auto-fills the template with `__file__`**: only when the template is empty or still holds the previous auto-filled reference; anything you typed yourself is never touched. Switching back to 「（整个目录）」 just removes that auto-filled reference.
+**There is now a single place to pick a library: the 「添加通配符」 directory tree** (see "Add-wildcard and output preview" below). The old 「词库目录」 and 「词库文件」 dropdowns have been merged into that tree and removed from the schema entirely (early development, no legacy-workflow compatibility kept).
 
 ## Pick modes
 
@@ -81,10 +82,12 @@ A root that has subdirectories is listed as **`root/（整个目录）`** plus i
 | 随机 (random) | Seeded random; the seed has `control_after_generate` so it changes per run |
 | 顺序 (sequential) | Takes the next line; the cursor is persisted in `user/0DAYE/wildcard_state.json` and wraps |
 | 固定 (fixed) | Always line `line_index` (1-based, wraps when out of range) |
-| 全部(批量) (batch) | Emits a whole batch: `按行` = one per reference line, `按组合` = one per structural combination; capped by `max_tasks` |
-| 逐行推进 (line advance) | One item per queue run, cursor +1 and persisted — resumes after a ComfyUI restart |
+| 全部(批量) (batch, default) | Emits a whole batch: `按行` = one per reference line, `按组合` = one per structural combination; capped by `max_tasks` |
+| 逐行推进 (line advance) | Same as `顺序`: one item per queue run, cursor +1 and persisted — resumes after a ComfyUI restart |
 
-When the **template is empty** and a `词库目录` is selected, the node references the selected library directly (same as writing `__file__`): `全部(批量)` runs every line, `顺序` advances the cursor line by line, `固定` takes line `line_index`. With a non-empty template nothing changes (you still need `__file__`; a template with text but no reference yields 1 item, and the panel warns about it).
+- The panel shows a permanent one-line **pick-mode explanation** right below 「输出预览」 (e.g. 「取值方式：固定 —— 永远取第 2 行」) and updates as soon as the mode changes, so there is nothing to guess.
+
+With an **empty template** the node outputs nothing (both the preview and the status line tell you to pick a library with 「添加通配符」). The **template input box** is about 6 lines tall by default (`computeLayoutSize` minHeight=150px) and grows up to 420px when you drag the node taller. A template with text but no reference yields 1 item and the panel warns about it.
 
 `sequence_scope` narrows what "sequential" means:
 
@@ -96,9 +99,9 @@ Cursors are keyed by node (`state_key`) plus wildcard, so multiple wildcards adv
 ## Batches and dispatch
 
 - Batch results are exposed through `text_list` (list output) so downstream nodes run once per item; `text` is the first item.
-- `max_tasks` caps a single run (1–1000, default 100); the overflow is dropped and reported in the status line.
+- `max_tasks` caps a single run (1–1000, default 20; the batch size is min(lines of that reference, this value)); the overflow is dropped and reported in the status line.
 - Panel **批量排队** = dispatch mode: the frontend POSTs `/prompt` once per item with its own `prompt_id`, `extra_data.0daye_batch`, and a rewritten `dispatch_index` / `dispatch_cursor`. Queueing pins the **current cursor into `dispatch_cursor`**, so the batch no longer shifts even if another run advances the cursor meanwhile (the "起 N" in the report is that pinned value).
-- While queueing, all eight buttons are disabled to prevent double queueing or accidental clearing, and queueing forces a fresh count first — if the batch size cannot be obtained it aborts instead of silently queueing a single item.
+- While queueing, 批量排队 / 停止本批 / 仅停当前 / 清理上批 are disabled to prevent double queueing or accidental clearing, and queueing forces a fresh count first — if the batch size cannot be obtained it aborts instead of silently queueing a single item.
 - Each queued prompt gets its own seed following the `生成控制` widget: `randomize` uses one random base per batch and increments per item (60 distinct seeds), writing the base back to the seed widget; `increment/decrement` shift along; `fixed` keeps a single seed for the whole batch. ComfyUI's native Queue button keeps using the frontend's own randomization.
 - **停止本批** clears the remaining items of this batch; **仅停当前** interrupts only the running one; **清理上批** only touches an *older* batch and tells you to use 停止本批 when it points at the current one. All three delete strictly by batch id and never call `wipe_queue`.
 - On interrupt / error the remaining items are cleaned automatically (advanced toggles `auto_clean_stop` / `auto_clean_error`).
@@ -111,16 +114,21 @@ Cursors are keyed by node (`state_key`) plus wildcard, so multiple wildcards adv
 
 | Widget | Meaning |
 |---|---|
-| `lora_mode` | off / fixed (`lora_name`) / random from folder (`lora_count` per item) / batched from folder (same set for the whole batch) / rotating cursor (persisted) |
+| `lora_mode` | off / fixed (`lora_name`) / random from folder (`lora_count` per item) / batched from folder (same set for the whole batch) / rotating cursor (persisted) / custom list (only what `lora_custom` holds) |
 | `lora_count` | Items per task (1–10, without replacement); `lora_count_mode=范围随机` picks between min and max |
-| `lora_dir` | Subdirectory under `models/loras` (includes its subdirectories) |
+| `lora_dir` | Subdirectory under `models/loras` (includes its subdirectories); unused by fixed and custom-list modes |
+| `lora_add` | Shown only when `lora_mode=自定义列表`; same options as `lora_name` (subdirectories included). Picking one appends it to `lora_custom`, duplicates are skipped with a notice, and the dropdown resets to empty |
+| `lora_custom` | One entry per line (or comma separated): `name` or `name:weight`. Names are paths relative to `models/loras`, extension kept (`anime/a.safetensors`) — exactly the form `lora_add` appends. Fixed count = first N in order, random range = N distinct picks; an explicit `:weight` overrides the weight mode; an empty list attaches nothing, and names missing from the LoRA index are reported instead of silently attached |
 | `lora_weight_mode` | fixed / random range / weight list (cycled) |
 | `lora_weight` | Default 1.0, range 0–2, step 0.05 |
 | `lora_weight_jitter` | Adds ±value to the final weight (0 = off) |
-| `lora_clip_weight` | `<0` writes one weight; `≥0` writes `<lora:name:w:clip>` |
+| `lora_clip_weight` | `<0` writes one weight; `≥0` writes `<lora:filename:w:clip>` |
 | Trigger words | Read from `<lora name>.trigger.txt` / `<lora name>.txt`, merged with the manual `lora_trigger_text` and the `trigger_text` port, deduplicated, then prepended (or appended) — one line or one line per LoRA |
 
-Tags look like `<lora:anime/a:1.0>`; `lora_list` holds one tag string per task, `lora_syntax` the first one.
+Tags look like `<lora:a:1.0>` (**filename only**); `lora_list` holds one tag string per task, `lora_syntax` the first one.
+
+**No local paths in tags**: whether a LoRA comes from the dropdown (`anime/a.safetensors`), the custom list or a subdirectory rotation, the tag keeps only the filename and drops `.safetensors`-style extensions. That is the common Civitai / A1111 form (same as LoraManager's legacy default), and name-based resolvers (LoraManager text loader, LoRA Syntax → Path, …) resolve filenames fine. A subdirectory in the tag travels with the prompt into image metadata, which both leaks your local folder layout and stops Civitai from matching the resource. When you need an exact path, wire a LoRA loader node — this node only produces text tags.
+**The trade-off is name ambiguity**: same-named LoRAs in different subdirectories collapse into one tag (`anime/a.safetensors` and `style/a.safetensors` both become `<lora:a:1.0>`), and a name-based resolver can only hit one of them; rename the files (e.g. `a_anime` / `a_style`) if you need to tell them apart.
 
 ## Outputs
 
@@ -134,8 +142,15 @@ Tags look like `<lora:anime/a:1.0>`; `lora_list` holds one tag string per task, 
 
 ## Panel
 
-The in-node panel shows: wildcard dir/file, line count, file count, structural combination count (not deduplicated), batch size, cursor, LoRA mode and the last picked line.
+The in-node panel shows: the template's first reference (引用：__x__; "模板里没有 __词库名__ 引用" when the template has no reference, and a 添加通配符 hint when the template is empty), its line count, file count, structural combination count (not deduplicated), batch size, cursor, LoRA mode and the last picked line.
 Buttons: 刷新词库 / 重新统计 / 重置轮转 / 批量排队 / 停止本批 / 仅停当前 / 清理上批 / 删同节点项, plus a second row 暂停本批 / 继续本批 / 放弃本批.
+
+## Add-wildcard and output preview
+
+- **添加通配符 (add wildcard)** — the combo right below the template is a directory tree (directories and files mixed in one tree, grouped by `/`; directories show up as leaves suffixed with `/（整个目录）`). Picking a **file** appends `__file_path__, ` to the template; picking a **directory** appends `__dir_path__, ` (the whole directory acts as one wildcard pool: one random line, or line-by-line in batch mode). Each pick **accumulates** without overwriting and auto-appends `, ` — the Impact-style "click to add" flow, with directories addable and addable multiple times.
+- **Directories and files live in one tree**: a directory leaf (`…/（整个目录）`) appends `__dir__` (whole directory as the library: one random line, or every line in batch mode); a file appends `__file__`.
+- **输出预览 (output preview)** — shows the resolved result for the current settings (first item, plus "本批共 N 条" when batching). It is a read-only dry-run (does not advance the sequential/line-by-line cursor) and refreshes when you hit 重新统计 or 刷新词库.
+- The node is a **pure text node**: every input has a default, so it produces output **without any upstream connection** (just pick a library with 「添加通配符」 to write it into the template).
 
 ## Pause and resume (finished items are never re-run)
 

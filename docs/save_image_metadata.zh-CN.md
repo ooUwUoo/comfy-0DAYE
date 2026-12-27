@@ -64,7 +64,8 @@
 
 ## 写入格式（CivitAI 读取点）
 
-- A1111 参数串：正面提示词 + ` <lora:名:权重>` 内联标签 → `Negative prompt:` 行 → `Steps:, Sampler:, CFG scale:, Seed:, Size: WxH, Model hash:, Model:, Denoising strength:, Lora hashes:` 字段行（缺字段跳过；denoise=1 不写；`embed_lora` 关则 LoRA 两块都省略）
+- A1111 参数串：正面提示词 + ` <lora:文件名:权重>` 内联标签 → `Negative prompt:` 行 → `Steps:, Sampler:, CFG scale:, Seed:, Size: WxH, Model hash:, Model:, Denoising strength:, Lora hashes:` 字段行（缺字段跳过；denoise=1 不写；`embed_lora` 关则 LoRA 两块都省略）
+- **LoRA 名称只写文件名**：`<lora:…>` 标签与 `Lora hashes:` 一律去目录（`\` 或 `/`）、去 `.safetensors` 等扩展名。提示词里已有的标签（来自通配符节点、LoraManager 完整路径模式或手写）落盘前统一归一；自动扫描到的同一 LoRA 不会重复追加。这样既是 Civitai/A1111 的通行写法，也不会把本地存放路径写进图片元数据。`Model:` 同样只写文件名（代价：不同子目录的同名 LoRA 会写成同一个标签，需要区分就直接给模型文件改名）。
 - PNG：`tEXt parameters`（`embed_parameters` 开时）；`embed_workflow` 开或原生模式再按官方 SaveImage 约定嵌 `prompt` + `extra_pnginfo` 各键（可拖回 ComfyUI 恢复工作流）
 - JPEG/WEBP：EXIF UserComment（0x9286），编码与 piexif/A1111 同约定（ASCII 前缀或 UNICODE 前缀 + UTF-16 带 BOM）；EXIF 单段约 64KB 限制，故不嵌工作流。同一张图的两种格式共用计数器编号。
 - 独立工作流 JSON（`save_workflow_json` 开时）：与图片同名 `.json`，内容取 `extra_pnginfo.workflow`（UI 格式，可拖回 ComfyUI 恢复）；经 `_sanitize_obj` 脱敏（与 PNG 内嵌同一套规则），写入失败只告警不中断。

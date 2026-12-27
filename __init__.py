@@ -17,6 +17,7 @@ from .text_cache import (
     TextCacheWithHistory,
     clear_history as _text_cache_clear_history,
     history_preview as _text_cache_history_preview,
+    append_line_to_txt as _text_cache_append_line,
 )
 from .save_image_metadata import (
     SaveImageMetadata,
@@ -546,7 +547,7 @@ async def comfy_entrypoint() -> SplitInpaintExtension:
 
 
 # 文本缓存「清空历史」API：execute 是类方法拿不到节点实例，前端面板按钮只能走 HTTP 路由
-# 清当前节点的历史抽屉（内存 + text_cache_history.json 同步）。
+# 清当前节点的历史抽屉（内存 + user/0DAYE/text_cache_history/<key>.json 同步）。
 from server import PromptServer  # noqa: E402
 from aiohttp import web  # noqa: E402
 
@@ -566,6 +567,24 @@ async def _text_cache_clear_route(request):
 async def _text_cache_list_route(request):
     return web.json_response(
         {"history_list": _text_cache_history_preview(request.query.get("key", "0"))}
+    )
+
+
+# 历史面板「加入」：把某条历史文本追加到节点参数 append_txt_path 指定的 txt
+# （面板按钮在浏览器里，写盘必须在后端做；路径由工作流里的控件值决定，故随请求传入）
+@PromptServer.instance.routes.post("/comfy_0DAYE/text_cache/append")
+async def _text_cache_append_route(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    # 文件读写放线程池，避免阻塞事件循环（同 wildcard 路由的既有约定）
+    status, message = await asyncio.to_thread(
+        _text_cache_append_line, data.get("path", ""), data.get("text", "")
+    )
+    return web.json_response(
+        {"ok": status != "error", "status": status, "message": message}
     )
 
 
@@ -838,6 +857,21 @@ async def _wc_files_route(request):
                                   "error": str(e)}, status=500)
 
 
+@PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/tree")
+async def _wc_tree_route(request):
+    """「添加通配符」下拉：返回所有目录与文件的相对路径（不含根标签，去重）。"""
+    try:
+        data = await asyncio.to_thread(_wc.wildcard_tree)
+        return web.json_response({
+            "dirs": data.get("dirs", []),
+            "files": data.get("files", []),
+            "whole": _wc.WHOLE_DIR,
+        })
+    except Exception as e:
+        return web.json_response({"dirs": [], "files": [], "whole": _wc.WHOLE_DIR,
+                                  "error": str(e)}, status=500)
+
+
 @PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/lora_names")
 async def _wc_lora_names_route(request):
     try:
@@ -879,6 +913,40 @@ async def _wc_count_route(request):
         return web.json_response({"ok": False, "error": str(e)}, status=500)
     res["ok"] = True
     return web.json_response(res)
+
+
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/resolve")
+async def _wc_resolve_route(request):
+    """「输出预览」：按当前配置解析模板，返回实际结果（只读游标，不推进、不落盘）。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    data = data or {}
+    try:
+        res = await asyncio.to_thread(
+            _wc.run_node,
+            template=data.get("template", ""),
+            wildcard_dir=data.get("wildcard_dir", ""),
+            wildcard_file=data.get("wildcard_file", _wc.WHOLE_DIR),
+            pick_mode=data.get("pick_mode", "随机"),
+            seed=int(data.get("seed", 0)),
+            max_tasks=data.get("max_tasks", 100),
+            batch_source=data.get("batch_source", "按行"),
+            line_index=data.get("line_index", 1),
+            state_key=data.get("state_key", 0),
+            max_depth=data.get("max_depth", 64),
+            sequence_scope=data.get("sequence_scope", "仅词库行"),
+            dry_run=True,
+        )
+        return web.json_response({
+            "ok": True,
+            "text": res["text"],
+            "text_list": res["text_list"],
+            "report": res["report"],
+        })
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
 @PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/state/reset")

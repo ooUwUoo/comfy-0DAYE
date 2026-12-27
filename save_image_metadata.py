@@ -19,7 +19,9 @@ Save Image MetaData —— 简洁版 CivitAI 兼容元数据保存节点 —— 
 CivitAI 兼容写法（A1111 格式参数串）：
   - PNG：tEXt 块 parameters=参数串；「完整」模式再嵌 prompt/workflow JSON（可拖回 ComfyUI 恢复工作流）。
   - JPEG：EXIF UserComment=参数串（CivitAI 读取点；EXIF 单段 ~64KB 限制，故不嵌工作流）。
-  - LoRA 以 <lora:名称:权重> 内联标签附在正面提示词后（CivitAI 解析点），另有 Lora hashes 字段。
+  - LoRA 以 <lora:文件名:权重> 内联标签附在正面提示词后（CivitAI 解析点），另有 Lora hashes 字段。
+    标签里的名称只写文件名：去目录、去模型扩展名（提示词里已有的标签同样会被归一化），
+    既是 Civitai/A1111 的通行写法，也避免把本地存放路径写进图片元数据。
 
 已知边界（设计取舍，非 bug）：
   - LLM/文本缓存等运行时生成的提示词静态追溯不到 → 用 positive_text/negative_text 手动接线。
@@ -268,6 +270,43 @@ def _rgthree_lora_item(v):
 
 # LoraManager「LoRA Text Loader」的 <lora:名:模型强度(:clip强度)> 语法标签
 _LORA_TAG_RE = re.compile(r"<lora:([^:>]+):([0-9.]+)(?::[0-9.]+)?>", re.IGNORECASE)
+
+# 参数串里的任意 <lora:…> 标签（名称可含目录、可带扩展名、可缺权重、可带 LBW 等附加段）。
+# 名称段额外容忍 `F:\` 这类盘符（冒号本是字段分隔符，这种不规范写法也要能归一）。
+_LORA_INLINE_RE = re.compile(r"<lora:((?:[A-Za-z]:[\\/])?[^:>]+)((?::[^>]*)?)>", re.IGNORECASE)
+
+# 元数据里要剥掉的模型扩展名（LoRA 也可能是 ckpt/pt/bin/gguf）
+_MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".sft")
+
+
+def lora_basename(name):
+    """LoRA 名 → 元数据用的文件名：去目录（\\ 或 /）、去模型扩展名。
+    A1111/CivitAI 的通行的写法是 <lora:文件名:权重>，不带目录也不带扩展名；
+    目录会让 Civitai 匹配不到资源，同时暴露本地存放结构。"""
+    s = str(name or "").strip().replace("\\", "/")
+    s = s.rsplit("/", 1)[-1]
+    low = s.lower()
+    for ext in _MODEL_EXTS:
+        if low.endswith(ext):
+            return s[: -len(ext)]
+    return s
+
+
+def normalize_lora_tags(text):
+    """把文本里所有 <lora:…> 标签的名称归一为文件名（权重 / LBW 等附加段原样保留）。
+
+    元数据写盘前的唯一规范化入口：提示词文本可能来自本插件通配符节点、LoraManager
+    文本加载器（其「完整路径」模式会写出子目录）或用户手写，任何一种都可能在标签里
+    带本地目录；这里统一去掉目录与扩展名，与 Civitai / A1111 / LoraManager legacy
+    默认的 <lora:文件名:权重> 写法对齐。非标签文本一律不动。"""
+    if not isinstance(text, str) or "<lora:" not in text.lower():
+        return text
+
+    def _repl(m):
+        base = lora_basename(m.group(1))
+        return f"<lora:{base}{m.group(2)}>" if base else m.group(0)
+
+    return _LORA_INLINE_RE.sub(_repl, text)
 
 
 def _parse_lora_syntax_items(text):
@@ -888,13 +927,22 @@ def build_parameters(info):
         正面提示词 <lora:名:权重>…
         Negative prompt: 负面提示词
         Steps: …, Sampler: …, CFG scale: …, Seed: …, Size: WxH, Model hash: …, Model: …, …
-    缺哪个字段就跳过哪个。"""
+    缺哪个字段就跳过哪个。LoRA 标签一律只写文件名（去目录、去扩展名）：提示词里
+    已有的标签先归一，自动扫描到的 LoRA 再补在后面，同一 LoRA 不重复追加。"""
     lines = []
-    pos = info.get("positive") or ""
-    tags = "".join(f" <lora:{base}:{_fmt_num(w)}>" for base, w, _h in info["loras"])
+    pos = normalize_lora_tags(info.get("positive") or "")
+    neg = normalize_lora_tags(info.get("negative") or "")
+    seen = {lora_basename(m.group(1)).lower() for m in _LORA_INLINE_RE.finditer(pos + "\n" + neg)}
+    extra = []
+    for base, w, _h in info["loras"]:
+        key = lora_basename(base)
+        if not key or key.lower() in seen:
+            continue  # 提示词里已有该 LoRA 的标签（保留原有权重），不再重复追加
+        seen.add(key.lower())
+        extra.append(f" <lora:{key}:{_fmt_num(w)}>")
+    tags = "".join(extra)
     if pos or tags:
         lines.append(pos + tags)
-    neg = info.get("negative") or ""
     if neg:
         lines.append(f"Negative prompt: {neg}")
 
@@ -1031,6 +1079,10 @@ def write_image_files(arr, img, full_output_folder, base, *,
     以及一键保存路由共用，落盘字节口径完全一致。
     """
     written = []
+    # 兜底：无论参数串来自 build_parameters 还是缓存里的历史快照（_f / pi），
+    # 落盘前都把 <lora:…> 标签归一为文件名，元数据不暴露本地目录。
+    if write_params:
+        params = normalize_lora_tags(params)
     if save_png:
         file = base + ".png"
         pnginfo = PngInfo()

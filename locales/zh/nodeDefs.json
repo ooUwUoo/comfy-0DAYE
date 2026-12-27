@@ -3,14 +3,20 @@
     "display_name": "蒙版分块重绘"
   },
   "TextCacheWithHistory": {
-    "display_name": "文本缓存"
+    "display_name": "文本缓存",
+    "inputs": {
+      "mode": { "name": "模式" },
+      "history_key": { "name": "历史键" },
+      "history_index": { "name": "历史序号" },
+      "history_max": { "name": "历史上限" },
+      "append_txt_path": { "name": "加入文件路径" }
+    }
   },
   "TextWildcardProcessor": {
     "display_name": "多功能文本通配符",
     "inputs": {
       "template": { "name": "提示词模板" },
-      "wildcard_dir": { "name": "词库目录" },
-      "wildcard_file": { "name": "词库文件" },
+      "add_wildcard": { "name": "添加通配符" },
       "pick_mode": { "name": "取值方式" },
       "seed": { "name": "种子" },
       "max_tasks": { "name": "最大任务数" },
@@ -44,7 +50,9 @@
       "dispatch_cursor": { "name": "派发起始游标" },
       "dispatch_mode": { "name": "派发模式" },
       "auto_clean_stop": { "name": "停止时清理" },
-      "auto_clean_error": { "name": "出错时清理" }
+      "auto_clean_error": { "name": "出错时清理" },
+      "lora_add": { "name": "添加到列表" },
+      "lora_custom": { "name": "自定义 LoRA 列表" }
     },
     "outputs": {
       "text": { "name": "提示词" },
