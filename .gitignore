@@ -17,4 +17,6 @@ wildcard_roots.json
 wildcard_roots.txt
 wildcard_roots*.example.*
 wildcard_state.json
+lora_meta_roots.txt
+lora_meta_roots*.example.*
 *.corrupt-*

@@ -135,9 +135,9 @@
 | 权重模式 | 固定 / 范围随机（上下限）/ 多权重列表（按序循环取用） |
 | 权重 / 上下限 / 列表 | 默认 1.0，范围 0–2，步长 0.05；「权重抖动」在最终值上再叠 ±该值（0=关闭） |
 | CLIP 权重 | 小于 0（默认）只写一个权重；大于等于 0 输出 `<lora:文件名:w:clip>` |
-| 触发词 | `<lora 同名>.trigger.txt` 或 `<lora 同名>.txt` 自动读取；与手动触发词、动态触发词端口合并去重后拼在段首（可改段尾），排版可整段一行或每 LoRA 一行 |
+| 触发词 | 按优先级取：`<同名>.trigger.txt` > `<同名>.metadata.json` / `.civitai.info` / `.json` 里的训练词 > `<同名>.txt` > 手动触发词 > 动态触发词端口；同一个 LoRA 只取第一个命中的来源，多个 LoRA 合并去重后拼在段首（可改段尾），排版可整段一行或每 LoRA 一行。元数据字段只认 `civitai.trainedWords`、顶层 `trainedWords`、`activation text`（及 `activationText`/`activation_text`），以及 `description` 里「触发词：/Trigger words:」这种明确标注的段落；**不读 `tags`**（Civitai 的 tags 是模型属性标签，不是触发词），文件坏了 / 没有字段会跳过并写进报告。名字省略扩展名、只写文件名也能命中（引擎先按清单解析真实条目）。元数据不在 LoRA 目录时，可在 `user/0DAYE/lora_meta_roots.txt` 里一行登记一个「元数据镜像根」（sidecar 与模型同目录时**不需要**这个文件） |
 
-输出标签形如 `<lora:a:1.0>`（**只写文件名**）；`lora_list` 是每条任务各自的标签串，`lora_syntax` 是第一条的。
+输出标签形如 `<lora:a:1.0>`（**只写文件名、权重保留一位小数**），**一律集中在提示词末尾**，多个标签之间、标签与正文之间只留一个空格；模板里已经手写的 `<lora:…>` 也会被收到末尾并按名字去重（同名以本节点配置的权重为准）。`lora_list` 是每条任务各自的标签串，`lora_syntax` 是第一条的。
 
 **标签里不写本地路径**：无论 LoRA 来自下拉（`anime/a.safetensors`）、自定义列表还是子目录轮转，标签一律只保留文件名并去掉 `.safetensors` 等扩展名——这是 Civitai / A1111 的通行写法（与 LoraManager 的 legacy 默认格式一致），下游按名字找文件的解析器（LoraManager 文本加载器、LoRA Syntax → Path 等）都支持按文件名解析。子目录写进标签会随提示词进入图片元数据，既暴露本地存放结构，也会让 Civitai 匹配不到资源。需要精确路径的场景请直接用 LoRA 加载器节点，本节点只产出文本标签。
 **代价是同名歧义**：不同子目录下的同名 LoRA 会写成同一个标签（`anime/a.safetensors` 与 `style/a.safetensors` 都变成 `<lora:a:1.0>`），下游按文件名解析时只能命中其中一个；要区分就先把文件改名（例如 `a_anime` / `a_style`）。

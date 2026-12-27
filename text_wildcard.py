@@ -266,16 +266,30 @@ class TextWildcardProcessor(io.ComfyNode):
                     label_on="拼接触发词",
                     label_off="不拼接触发词",
                     tooltip=(
-                        "是否把 LoRA 触发词拼进提示词。触发词来源：LoRA 同目录的 "
-                        "<同名>.trigger.txt / <同名>.txt、手动填的触发词、动态触发词端口。\n"
-                        "注意：关掉后三处触发词都不会出现在提示词里；多个 LoRA 的触发词会合并去重。"
+                        "是否把 LoRA 触发词拼进提示词。来源按优先级：\n"
+                        "1) <同名>.trigger.txt；2) <同名>.metadata.json / .civitai.info / .json 里的训练词"
+                        "（civitai.trainedWords、顶层 trainedWords、activation text，"
+                        "以及 description 里「触发词：」这种明确标注的段落）；3) <同名>.txt；"
+                        "4) 手动触发词；5) 动态触发词端口。\n"
+                        "**不读 tags**：Civitai 的 tags 是模型属性标签（tool/moss/style…），不是提示词里的触发词，"
+                        "只有 tags 的 LoRA 就是不拼任何词。\n"
+                        "注意：关掉后任何来源的触发词都不会出现；同一个 LoRA 只取第一个命中的来源，"
+                        "多个 LoRA 之间的触发词合并去重；"
+                        "元数据文件坏了或没有可用字段会跳过并写进报告。\n"
+                        "sidecar 一般都和模型放在同一个目录，按模型真实路径直接读，无需配置；"
+                        "只有元数据与模型分处两地时，才需要在 user/0DAYE/lora_meta_roots.txt "
+                        "里登记「元数据镜像根」。"
                     ),
                 ),
                 io.Combo.Input(
                     "lora_trigger_pos",
                     options=["段首", "段尾"],
                     default="段首",
-                    tooltip="触发词放在提示词段首还是段尾。只在拼接触发词开启时生效。",
+                    tooltip=(
+                        "触发词放在提示词段首还是段尾。只在拼接触发词开启时生效。\n"
+                        "注意：<lora:…> 标签固定收在提示词末尾；选「段尾」时触发词紧挨在标签之前"
+                        "（正文 …, 触发词 <lora:a:1.0>），选「段首」时触发词在最前、标签在最后，互不干扰。"
+                    ),
                 ),
                 io.Combo.Input(
                     "lora_trigger_layout",
@@ -290,7 +304,10 @@ class TextWildcardProcessor(io.ComfyNode):
                     "lora_trigger_sep",
                     default=", ",
                     advanced=True,
-                    tooltip="触发词与提示词 / LoRA 标签之间的分隔符（默认「, 」）。填空串会把两段直接粘在一起。",
+                    tooltip=(
+                        "触发词与正文之间的分隔符（默认「, 」），也用于多个触发词之间的连接。\n"
+                        "注意：不参与 <lora:…> 标签的拼接——标签之间、标签与正文之间固定用单个空格。"
+                    ),
                 ),
                 io.Float.Input(
                     "lora_clip_weight",
@@ -418,8 +435,8 @@ class TextWildcardProcessor(io.ComfyNode):
                         "anime/sub/b.safetensors\n"
                         "x.safetensors:1\n"
                         "名字与「添加到列表」下拉同源：是相对 models/loras 的路径，带子目录、保留原扩展名"
-                        "（如 anime/a.safetensors），执行时按这个相对路径去找 LoRA；"
-                        "输出的 <lora:…> 标签只写文件名（去子目录、去扩展名）。\n"
+                        "（如 anime/a.safetensors），执行时按这个相对路径去找 LoRA（省略扩展名、只写文件名也能查到）；"
+                        "输出的 <lora:…> 标签只写文件名（去子目录、去扩展名），并统一收在提示词末尾。\n"
                         "注意：只在 LoRA 模式=自定义列表 时生效；写了 :权重 就以它为准，"
                         "没写才按「权重模式」取；数量模式=固定 按顺序取前 N 个，范围随机 随机取 N 个不重复；"
                         "列表为空=不挂 LoRA，名单里没找到的名字不会静默挂载，会写进报告。"

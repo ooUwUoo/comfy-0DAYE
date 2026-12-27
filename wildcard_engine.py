@@ -1548,23 +1548,278 @@ def _lora_candidates(dir_name):
     return [n for n in lora_names() if n.replace("\\", "/").startswith(prefix)]
 
 
-def lora_sidecar_trigger(name):
-    """LoRA 触发词 sidecar：<lora 同目录>/<同名>.trigger.txt 或 .txt。"""
-    p = None
+# ---------------------------------------------------------------- LoRA 触发词 sidecar
+# 支持的同类文件（优先级从高到低）：
+#   <名>.trigger.txt  >  <名>.metadata.json / <名>.civitai.info / <名>.json  >  <名>.txt
+# 结构化字段：civitai.trainedWords、顶层 trainedWords、activation text / activationText /
+# activation_text、tags（字符串数组）、description 里明确标注的触发词段落（最后兜底）。
+_LORA_META_EXTS = (".metadata.json", ".civitai.info", ".json")
+_META_CACHE = {}
+_META_CACHE_CAP = 512
+_META_WORD_KEYS = ("trainedWords", "activation text", "activationText", "activation_text")
+# description 兜底：只捞「触发词：xxx」这类明确段落，避免把整段介绍塞进提示词
+_DESC_TRIGGER_RE = re.compile(
+    r"(?:trigger\s*words?|activation\s*words?|触发词|触发提示词)\s*[:：]\s*([^\n\r]+)", re.I)
+
+
+def lora_roots():
+    """folder_paths 里登记的 loras 搜索根（按注册顺序）。"""
     try:
-        p = folder_paths.get_full_path("loras", name)
+        return list(folder_paths.folder_names_and_paths.get("loras", ([], set()))[0])
     except Exception:
-        p = None
-    if not p or not os.path.isfile(p):
+        return []
+
+
+_LORA_META_EXAMPLE_TXT = """\
+# LoRA 元数据镜像根（**一般不需要**，先看下面）
+#
+# 一行一个路径；# 开头是注释；空行忽略。支持绝对路径 / UNC / %环境变量%。
+#
+# 绝大多数情况 sidecar 就在模型同一个目录里（<名>.metadata.json / .civitai.info /
+# .trigger.txt / <名>.txt），插件直接按模型的真实路径去找，**不需要本文件**。
+# 只有当元数据与模型分处两地（例如下载器把 .metadata.json 存到另一棵树）时，
+# 才把「元数据那棵树的根」写在这里，插件会按 LoRA 的相对路径去对应位置找。
+#
+# 例子（把前面的 # 去掉就能用）：
+# D:\\civitai_meta
+# \\\\NAS\\share\\lora_meta
+"""
+
+
+def _ensure_lora_meta_example():
+    """首次读取时生成 lora_meta_roots.example.txt（只生成示例，不自动创建真实配置）。"""
+    path = os.path.join(USER_DATA_DIR, "lora_meta_roots.example.txt")
+    try:
+        if os.path.exists(path):
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_LORA_META_EXAMPLE_TXT)
+    except Exception:
+        pass
+
+
+_META_ROOTS_CACHE = {"key": None, "roots": []}
+
+
+def lora_meta_roots():
+    """额外的「元数据镜像根」：user/0DAYE/lora_meta_roots.txt，一行一个路径（# 注释）。
+
+    只在「元数据不和模型放一起」时才需要：默认情况下 sidecar（<名>.metadata.json、
+    .civitai.info、.trigger.txt、<名>.txt）就在模型同目录，插件按 lora_real_path() 的
+    真实路径直接读（lora_meta_roots.txt 不存在时返回空列表，行为不变）。
+    若下载器把 sidecar 存到了另一棵结构相同的目录树里，把「那棵树的根」写进本文件，
+    就能按 LoRA 的相对路径在镜像树里找到。
+    按 (mtime, size) 缓存，避免批量执行时反复读盘。
+    """
+    path = os.path.join(USER_DATA_DIR, "lora_meta_roots.txt")
+    try:
+        st = os.stat(path)
+        key = (path, int(st.st_mtime), st.st_size)
+    except OSError:
+        _ensure_lora_meta_example()
+        return []
+    if _META_ROOTS_CACHE["key"] == key:
+        return list(_META_ROOTS_CACHE["roots"])
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                p = _resolve_root_path(s)
+                if p and os.path.isdir(p) and p not in out:
+                    out.append(p)
+    except Exception:
+        out = []
+    _META_ROOTS_CACHE["key"] = key
+    _META_ROOTS_CACHE["roots"] = out
+    return list(out)
+
+
+def lora_real_path(name):
+    """LoRA 的真实磁盘路径（绝对路径直接用；否则按清单解析后逐个根去找）。"""
+    raw = (name or "").strip()
+    if raw and os.path.isabs(raw) and os.path.isfile(raw):
+        return raw
+    resolved = resolve_lora_name(raw)
+    rel = resolved.replace("\\", "/").lstrip("/")
+    for root in lora_roots():
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            return p
+    try:
+        return folder_paths.get_full_path("loras", resolved) or ""
+    except Exception:
         return ""
-    base = os.path.splitext(p)[0]
-    for cand in (base + ".trigger.txt", base + ".txt"):
-        if os.path.isfile(cand):
-            words = []
-            for _w, t in read_entries(cand):
-                words.append(t)
-            return ", ".join(words)
-    return ""
+
+
+def _lora_bases(name):
+    """可能放着同名 sidecar 的「去扩展名路径」列表（去重保序）。
+
+    覆盖三种写法：绝对路径 / 清单里的相对路径（省略扩展名也算）/ 各搜索根 + 元数据镜像根。
+    """
+    raw = (name or "").strip()
+    out = []
+    if raw and os.path.isabs(raw):
+        out.append(os.path.splitext(raw.replace("\\", "/"))[0])
+    rel = os.path.splitext(resolve_lora_name(raw).replace("\\", "/").lstrip("/"))[0]
+    for root in lora_roots() + lora_meta_roots():
+        b = os.path.join(root, rel)
+        if b not in out:
+            out.append(b)
+    return out
+
+
+def _cached_file(path, reader):
+    """按 (mtime, size) 缓存读盘结果：文件改了自动重读，坏文件不缓存成异常。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, int(st.st_mtime), st.st_size)
+    if key in _META_CACHE:
+        return _META_CACHE[key]
+    try:
+        val = reader(path)
+    except Exception:
+        val = None
+    if len(_META_CACHE) > _META_CACHE_CAP:
+        _META_CACHE.clear()
+    _META_CACHE[key] = val
+    return val
+
+
+def _read_trigger_txt(path):
+    return [t for _w, t in read_entries(path)]
+
+
+def _as_words(v):
+    """字符串（按 , ， ; ； 换行切）或列表 → 触发词列表。"""
+    if isinstance(v, str):
+        return [t.strip() for t in re.split(r"[,，;；\r\n]+", v) if t.strip()]
+    if isinstance(v, list):
+        out = []
+        for it in v:
+            if isinstance(it, str) and it.strip():
+                out.append(it.strip())
+            elif isinstance(it, dict):
+                s = str(it.get("name") or it.get("word") or "").strip()
+                if s:
+                    out.append(s)
+        return out
+    return []
+
+
+def _meta_field(obj, key):
+    """在 JSON 里按字段名找值（大小写/下划线/空格/连字符归一，深度 3 以内）。"""
+    want = re.sub(r"[\s_\-]+", "", str(key)).lower()
+    hit = []
+
+    def walk(o, depth):
+        if hit or depth > 3 or not isinstance(o, dict):
+            return
+        for k, v in o.items():
+            if re.sub(r"[\s_\-]+", "", str(k)).lower() == want:
+                hit.append(v)
+                return
+            if isinstance(v, dict):
+                walk(v, depth + 1)
+
+    walk(obj, 0)
+    return hit[0] if hit else None
+
+
+def _desc_words(text):
+    """description 兜底：只认「触发词：…」明确标注的那一段，限量 8 条、每条≤60 字。"""
+    if not isinstance(text, str) or not text:
+        return []
+    plain = re.sub(r"<[^>]+>", "\n", text)
+    plain = re.sub(r"&[a-zA-Z]+;", " ", plain)
+    out = []
+    for m in _DESC_TRIGGER_RE.finditer(plain):
+        for t in re.split(r"[,，;；]+", m.group(1)):
+            t = t.strip(" .·-—、:：")
+            if t and len(t) <= 60:
+                out.append(t)
+        if out:
+            break
+    return out[:8]
+
+
+def _meta_words_from_obj(obj):
+    """JSON 对象 → (触发词, 命中的字段名)。
+
+    **只认明确的「训练/激活词」字段，绝不从 tags 取词**：Civitai 的 tags 是
+    模型属性标签（tool/moss/small/style…），不是提示词里该出现的触发词，
+    「只有 tags 的 LoRA 本来不需要触发词也能生效」——把它们塞进提示词只会污染。
+    description 只在出现「触发词：/Trigger words:」这类**显式标注**时才取那一小段。
+    """
+    if not isinstance(obj, dict):
+        return [], ""
+    for key in _META_WORD_KEYS:
+        words = _as_words(_meta_field(obj, key))
+        if words:
+            return words, key
+    for key in ("description", "modelDescription", "notes"):
+        words = _desc_words(_meta_field(obj, key))
+        if words:
+            return words, key + "(触发词段落)"
+    return [], ""
+
+
+def _read_meta(path):
+    """读一个元数据文件 → (触发词, 字段, 提示)。坏文件/无字段不抛异常。"""
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            obj = json.load(f)
+    except Exception:
+        return [], "", f"{os.path.basename(path)} 解析失败，已跳过"
+    words, field = _meta_words_from_obj(obj)
+    if not words:
+        return [], "", f"{os.path.basename(path)} 里没有可读的触发词字段，已跳过"
+    return words, field, ""
+
+
+def lora_trigger_words(name):
+    """一个 LoRA 的触发词 → {words, source, field, note}。
+
+    优先级：<名>.trigger.txt > 结构化元数据（metadata.json / civitai.info / json）> <名>.txt。
+    同一 LoRA 只取第一个命中的来源（避免 metadata 与 txt 重复同一个词）。
+    """
+    bases = _lora_bases(name)
+    for b in bases:
+        p = b + ".trigger.txt"
+        if os.path.isfile(p):
+            words = _cached_file(p, _read_trigger_txt) or []
+            if words:
+                return {"words": words, "source": "trigger.txt", "field": "", "note": ""}
+    note = ""
+    for b in bases:
+        for ext in _LORA_META_EXTS:
+            p = b + ext
+            if not os.path.isfile(p):
+                continue
+            got = _cached_file(p, _read_meta)
+            if not got:
+                continue
+            words, field, err = got
+            if words:
+                return {"words": words, "source": os.path.basename(p), "field": field, "note": ""}
+            note = note or err
+    for b in bases:
+        p = b + ".txt"
+        if os.path.isfile(p):
+            words = _cached_file(p, _read_trigger_txt) or []
+            if words:
+                return {"words": words, "source": "txt", "field": "", "note": note}
+    return {"words": [], "source": "", "field": "", "note": note}
+
+
+def lora_sidecar_trigger(name):
+    """兼容旧接口：触发词拼成一个字符串（, 分隔）。"""
+    return ", ".join(lora_trigger_words(name)["words"])
 
 
 def _lora_rng(seed, state_key, index, offset):
@@ -1611,6 +1866,75 @@ def _normalize_lora_key(name):
     return _ascii_lower((name or "").replace("\\", "/").strip().strip("/"))
 
 
+def _lora_stem(name):
+    """归一后的名字去扩展名（仍是相对路径）。"""
+    return os.path.splitext(_normalize_lora_key(name))[0]
+
+
+def _lora_base(name):
+    """归一后的名字只留文件名主干（去子目录、去扩展名）。"""
+    return _lora_stem(name).rsplit("/", 1)[-1]
+
+
+_resolve_cache = {}
+_lora_index_cache = {}
+
+
+def _lora_index():
+    """LoRA 清单的三种索引（归一全名 / 去扩展名 / 只留文件名），按清单长度与首尾项缓存。"""
+    names = lora_names()
+    key = (len(names), names[0] if names else "", names[-1] if names else "")
+    if _lora_index_cache.get("key") == key:
+        return _lora_index_cache
+    by_key, by_stem, by_base = {}, {}, {}
+    for n in names:
+        by_key.setdefault(_normalize_lora_key(n), n)
+        by_stem.setdefault(_lora_stem(n), []).append(n)
+        by_base.setdefault(_lora_base(n), []).append(n)
+    _lora_index_cache.update({"key": key, "by_key": by_key,
+                              "by_stem": by_stem, "by_base": by_base})
+    return _lora_index_cache
+
+
+def resolve_lora_name(name):
+    """用户写的 LoRA 名字 → LoRA 清单里的真实条目（找不到就原样返回）。
+
+    依次匹配：原样 → 归一后（斜杠/大小写）→ 归一后去扩展名（写相对路径但省略 .safetensors）
+    → 只写文件名（去子目录去扩展名，且必须唯一命中才认）。
+    触发词 sidecar 与「是否在清单里」都走它，所以自定义列表里三种写法行为一致：
+    完整路径 / 省略扩展名 / 只写文件名。
+    """
+    raw = (name or "").strip()
+    names = lora_names()
+    if not names or not raw:
+        return raw
+    if raw in names:
+        return raw
+    ck = (len(names), names[0] if names else "", raw)
+    hit = _resolve_cache.get(ck)
+    if hit is not None:
+        return hit
+    key = _normalize_lora_key(raw)
+    out = raw
+    idx = _lora_index()
+    by_key = idx["by_key"]
+    if key in by_key:
+        out = by_key[key]
+    elif _lora_stem(raw):
+        hits = idx["by_stem"].get(_lora_stem(raw)) or []
+        if len(hits) == 1:
+            out = hits[0]
+        elif "/" not in key:
+            # 只写文件名（没有路径）时才允许退到「同名文件」；写了路径就不猜，避免指错目录
+            hits = idx["by_base"].get(_lora_base(raw)) or []
+            if len(hits) == 1:
+                out = hits[0]
+    if len(_resolve_cache) > 4096:
+        _resolve_cache.clear()
+    _resolve_cache[ck] = out
+    return out
+
+
 def _parse_custom_loras(text):
     """自定义 LoRA 列表 → [(名字, 权重或 None)]；按名字去重并保持书写顺序。"""
     out, seen = [], set()
@@ -1627,22 +1951,14 @@ def _parse_custom_loras(text):
 
 
 def custom_lora_unknown(items):
-    """自定义列表里不在 LoRA 清单中的名字（保持原写法；清单为空时不判定，避免全报）。"""
+    """自定义列表里不在 LoRA 清单中的名字（保持原写法；清单为空时不判定，避免全报）。
+
+    「在不在清单里」用 resolve_lora_name 判定，所以省略扩展名 / 只写文件名也算命中。
+    """
     names = lora_names()
     if not names:
         return []
-    have = set()
-    for n in names:
-        k = _normalize_lora_key(n)
-        have.add(k)
-        have.add(os.path.splitext(k)[0])   # 允许不写扩展名
-    out = []
-    for name, _w in items:
-        k = _normalize_lora_key(name)
-        if k in have or os.path.splitext(k)[0] in have:
-            continue
-        out.append(name)
-    return out
+    return [name for name, _w in items if resolve_lora_name(name) not in names]
 
 
 def _round2(v):
@@ -1749,6 +2065,52 @@ def lora_tag(name, weight, clip_weight=-1.0):
     if cw >= 0:
         return f"<lora:{nm}:{w}:{_round2(max(0.0, min(2.0, cw)))}>"
     return f"<lora:{nm}:{w}>"
+
+
+# 正文里已经写好的 <lora:名字:权重[:clip]> 标签（用户手写 / 别的节点拼进来的）
+_INLINE_LORA_RE = re.compile(
+    r"<\s*lora\s*:\s*([^<>:]+?)\s*:\s*(-?\d+(?:\.\d+)?)\s*(?::\s*(-?\d+(?:\.\d+)?)\s*)?>",
+    re.I)
+
+
+def split_lora_tags(text):
+    """把正文里的 <lora:…> 标签摘出来 → (去掉标签的正文, [标签原文…])。
+
+    标签统一收到提示词末尾（与 LoraManager 一致），所以中间/句首的一律先摘掉；
+    摘完留下的接缝空白由 collapse_spaces 收口。
+    """
+    src = text or ""
+    out, tags, pos = [], [], 0
+    for m in _INLINE_LORA_RE.finditer(src):
+        out.append(src[pos:m.start()])
+        tags.append(m.group(0).strip())
+        pos = m.end()
+    if not tags:
+        return src, []
+    out.append(src[pos:])
+    return "".join(out), tags
+
+
+def lora_tag_name(tag):
+    """<lora:名字:权重> → 归一后的名字（标签去重用）。"""
+    m = _INLINE_LORA_RE.match((tag or "").strip())
+    return _normalize_lora_key(m.group(1) if m else tag)
+
+
+def collapse_spaces(text):
+    """连续空格/制表符收成一个（不动换行：「每 LoRA 一行」的排版要保留）。"""
+    return re.sub(r"[ \t]{2,}", " ", text or "")
+
+
+def _seam_join(left, right, sep):
+    """按 sep 拼接两段：接缝处已有空白不再叠加（避免出现双空格）。"""
+    l = (left or "").rstrip()
+    r = (right or "").lstrip()
+    if not l:
+        return right or ""
+    if not r:
+        return l
+    return f"{l}{sep}{r}"
 
 
 # ---------------------------------------------------------------- 状态持久化
@@ -2724,9 +3086,9 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
         picked_all = [picked_all[sel]]
         report_bits.append(f"派发 #{sel + 1}")
 
-    # ---- LoRA（逐条独立重抽）
+    # ---- LoRA（逐条独立重抽；标签之间单个空格，最终统一收到提示词末尾）
     lora_plans = []
-    lora_syntax_list = []
+    lora_tag_lists = []
     for i in range(len(texts)):
         picks = plan_lora(lora_mode, lora_dir, lora_name, lora_count, lora_count_mode,
                           lora_count_min, lora_count_max, lora_weight_mode,
@@ -2734,8 +3096,11 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
                           lora_weight_jitter, seed, state_key, i, lora_seed_offset, eff_store,
                           custom_text=lora_custom)
         lora_plans.append(picks)
-        lora_syntax_list.append(", ".join(
-            t for t in (lora_tag(nm, w, lora_clip_weight) for nm, w in picks) if t))
+        # 标签名用解析后的真实条目（大小写/省略扩展名都对齐到清单里的写法），只写文件名
+        lora_tag_lists.append(
+            [t for t in (lora_tag(resolve_lora_name(nm), w, lora_clip_weight)
+                         for nm, w in picks) if t])
+    lora_syntax_list = [" ".join(tags) for tags in lora_tag_lists]
 
     # 自定义列表的说明：空列表退化为不挂；清单里没有的名字不静默挂载，写进报告
     if lora_mode == "自定义列表":
@@ -2748,35 +3113,56 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
             if _unk:
                 report_bits.append("自定义列表里未在 LoRA 清单 " + "、".join(_unk[:3]))
 
-    # ---- 触发词拼接（手动端口 + sidecar，去重保序）
-    manual = [t.strip() for t in re.split(r"[,，\n]+", (trigger_text or "")) if t.strip()]
-    manual += [t.strip() for t in re.split(r"[,，\n]+", (lora_trigger_text or "")) if t.strip()]
+    # ---- 触发词拼接（sidecar > 手动触发词 > 动态端口，去重保序）
+    manual = [t.strip() for t in re.split(r"[,，\n]+", (lora_trigger_text or "")) if t.strip()]
+    manual += [t.strip() for t in re.split(r"[,，\n]+", (trigger_text or "")) if t.strip()]
     trig_enabled = bool(lora_trigger_switch)
+    trig_notes = set()
     final_texts = []
     for i, txt in enumerate(texts):
-        words = list(manual)
+        words = []
         if trig_enabled:
             for nm, _w in lora_plans[i]:
-                extra = lora_sidecar_trigger(nm)
-                if extra:
-                    words.extend(t.strip() for t in re.split(r"[,，\n]+", extra) if t.strip())
+                got = lora_trigger_words(nm)
+                if got.get("note"):
+                    trig_notes.add(str(got["note"]))
+                for w in got["words"]:
+                    words.extend(t.strip() for t in re.split(r"[,，\n]+", w) if t.strip())
+        words.extend(manual)
         seen, uniq = set(), []
         for w in words:
             if w and w not in seen:
                 seen.add(w)
                 uniq.append(w)
-        lora_syntax = lora_syntax_list[i]
-        head = f"{lora_syntax}{lora_trigger_sep}" if lora_syntax else ""
+        # 触发词位置独立生效：段首=顶在最前；段尾=紧挨在 LoRA 标签之前
+        body = txt
         if uniq:
             if lora_trigger_layout == "每 LoRA 一行":
                 trig_str = "\n".join(uniq)
             else:
                 trig_str = lora_trigger_sep.join(uniq)
             if lora_trigger_pos == "段尾":
-                txt = f"{txt}{lora_trigger_sep}{trig_str}"
+                body = _seam_join(body, trig_str, lora_trigger_sep)
             else:
-                txt = f"{trig_str}{lora_trigger_sep}{txt}"
-        final_texts.append((head + txt) if head else txt)
+                body = _seam_join(trig_str, body, lora_trigger_sep)
+        # 标签一律集中在提示词末尾（正文里已经写好的 <lora:…> 也一并摘出来收到末尾），
+        # 标签之间、标签与正文之间都只留一个空格，避免出现双空格
+        body, inline_tags = split_lora_tags(body)
+        if inline_tags:
+            # 摘掉标签的位置可能留下双空格/行首空白，收一下（没摘标签就不动正文）
+            body = collapse_spaces(body).strip()
+        tags, seen_tag = [], set()
+        for t in lora_tag_lists[i] + inline_tags:
+            k = lora_tag_name(t)
+            if k in seen_tag:
+                continue
+            seen_tag.add(k)
+            tags.append(t)
+        final_texts.append(_seam_join(body, " ".join(tags), " ") if tags else body)
+
+    # sidecar 读不到的说明（坏 JSON / 没有触发词字段）进报告，不静默
+    for _note in sorted(trig_notes)[:3]:
+        report_bits.append("触发词 " + _note)
 
     # ---- picked / report
     picked_str = []
