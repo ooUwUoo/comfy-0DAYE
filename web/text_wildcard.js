@@ -26,7 +26,7 @@ import {
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
   appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora,
   buildLoraPickOptions, decideLoraPick, loraPickHint, HIDDEN_WIDGETS,
-  canonicalLoraPath, loraNameOptions, loraDirOptions, loraStatusText,
+  canonicalLoraPath, loraNameOptions, loraDirOptions, loraCurrentLine, loraEnabledLine,
 } from "./text_wildcard_core.js";
 
 const NODE_NAME = "TextWildcardProcessor";
@@ -54,6 +54,8 @@ function ensureStyle() {
     /* Vue(Nodes 2.0)：DOM widget 包装 div.dom-widget 默认落 subgrid 第一子列(min-content)，
     宽度只由内容决定、节点拉宽时不跟随。:has() 声明式跨满两列，重建包装 div 自动重新匹配。 */
 div.dom-widget:has(> .od-wc){grid-column:1 / -1;min-width:0;}
+/* LoRA 页只读行同理：跨满两列，否则 Vue 下挤在 min-content 首列里 */
+div.dom-widget:has(> .od-wc-loracur){grid-column:1 / -1;min-width:0;}
 .od-wc{width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;
       background:#16161b;color:#cfcfd6;font-family:Consolas,'Microsoft YaHei',monospace;
       font-size:12px;line-height:1.55;padding:4px 6px;border-top:1px solid #33333c;}
@@ -68,6 +70,11 @@ div.dom-widget:has(> .od-wc){grid-column:1 / -1;min-width:0;}
     /* 取值方式说明：一行常驻，切换取值方式立即更新 */
     .od-wc-modehint{flex:none;margin-bottom:3px;color:#9fb0c8;font-size:11px;
       white-space:normal;word-break:break-word;}
+    /* LoRA 页「当前：…」只读行：紧跟 lora_pick 下方，单行不换行、过长省略 */
+    .od-wc-loracur{width:100%;box-sizing:border-box;padding:0 8px;color:#9fb0c8;font-size:11px;
+      line-height:19px;height:19px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+      font-family:Consolas,'Microsoft YaHei',monospace;}
+    .od-wc-loracur.od-wc-loracur-warn{color:#d8a657;}
     .od-wc-btns{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:4px;}
     /* 第二行（暂停 / 继续 / 放弃）：3 等分，与上面一行视觉上留一点间距 */
     .od-wc-btns2{grid-template-columns:repeat(3,1fr);margin-top:3px;}
@@ -254,12 +261,10 @@ function renderStatus(node) {
     cursor: st.cursor,
     loraMode: wv(node, "lora_mode", "不使用"),
     loraText: s.lora,
-    loraCurrent: loraStatusText({
+    // 第一页只给一句「已启用（模式）」，完整细节在 LoRA 页的只读行里
+    loraEnabled: loraEnabledLine({
       loraMode: wv(node, "lora_mode", "不使用"),
-      loraName: wv(node, "lora_name", ""),
-      loraDir: wv(node, "lora_dir", "（全部）"),
       loraCustom: wv(node, "lora_custom", ""),
-      lastAdded: st.lastCustom || "",
     }),
     last: st.last,
     warn: s.warn,
@@ -291,6 +296,7 @@ function renderStatus(node) {
       lineIndex: wv(node, "line_index", 1),
     });
   }
+  renderLoraCur(node);
 }
 
 // —— 统计（去抖 + 过期丢弃 + 超时下限）——
@@ -937,7 +943,8 @@ function attachResizeGrip(node, p) {
 const TAB_H = 28;
 const TAB_PROP = "odWcTab";
 const TAB_H_PROP = "odWcTabH";
-const TAB_DOM_NAMES = new Set(["0daye_wctabs", "0daye_wcpanel"]);
+// DOM 控件（不自带取值、不参与分页循环）：标签栏、底部面板、LoRA 页只读行
+const TAB_DOM_NAMES = new Set(["0daye_wctabs", "0daye_wcpanel", "0daye_wcloracur"]);
 const SETTLE_PX = 4;
 let odWcPointerDown = false;
 
@@ -1039,6 +1046,7 @@ function applyTabPage(node, page) {
     setWidgetTabHidden(node, w, hidden);
   }
   if (node._odWc) setPanelTabHidden(node, node._odWc, tab !== "main");
+  syncLoraCurVisibility(node);
   node._odWcTabs?.renderButtons?.();
   assertTabsVisible(node);
   node.graph?.setDirtyCanvas?.(true, true);
@@ -1194,7 +1202,113 @@ function createTabsWidget(node) {
   };
   assertTabsVisible(node);
   node._odWcTabs.renderButtons();
+  createLoraCurWidget(node);
   return widget;
+}
+
+// ================================================================ LoRA 页只读行
+// 「当前：…」原来是底部状态面板里的一行。现在只在 LoRA 页显示，且紧贴「选择 LoRA」下拉下方：
+//   · 独立 DOM widget（serialize:false → 不占 widgets_values 槽位，老工作流照旧读）；
+//   · 其它页 display:none + 行高归 0（旧 canvas 给 computeLayoutSize 0、Vue 下 min-content 行自然塌陷）
+//     → 不显示、也不占位、不撑高节点；
+//   · 文案是 core 的纯函数 loraCurrentLine/loraStatusText，这里只负责取控件值 + 写 DOM。
+const LORA_CUR_H = 19; // 单行高度（与 CSS line-height/height 一致）
+const LORA_CUR_NAME = "0daye_wcloracur";
+
+function isLoraPage(node) {
+  return currentPageId(node?.properties) === "lora";
+}
+
+function createLoraCurWidget(node) {
+  if (node._odWcLoraCur) return node._odWcLoraCur.widget;
+  ensureStyle();
+  const el = document.createElement("div");
+  el.className = "od-wc-loracur";
+  el.style.display = "none"; // 默认（非 LoRA 页）不显示、不占位
+  const widget = node.addDOMWidget(LORA_CUR_NAME, "wcloracur", el, {
+    serialize: false,
+    hideOnZoom: false,
+    hideInPanel: true,
+    margin: 0,
+    getMinHeight: () => (isLoraPage(node) ? LORA_CUR_H : 0),
+  });
+  try {
+    const vis = widget._visibility || (widget._visibility = {});
+    vis.surfaces = vis.surfaces || {};
+    vis.surfaces.panel = "never";
+  } catch (_) {}
+  // 双引擎：旧版按当前页给 0/19 的固定行高；Vue 下返回 null（min-content 行，
+  // 元素 display:none 时该行自然为 0，不产生空白带）
+  Object.defineProperty(widget, "computeLayoutSize", {
+    configurable: true,
+    get() {
+      if (isVueNodes()) return null;
+      return () => {
+        const h = isLoraPage(node) ? LORA_CUR_H : 0;
+        return { minHeight: h, maxHeight: h, minWidth: 1 };
+      };
+    },
+    set() {},
+  });
+  Object.defineProperty(widget, "computeSize", {
+    configurable: true,
+    get() {
+      if (!isVueNodes()) return undefined;
+      return (w) => [w ?? 1, isLoraPage(node) ? LORA_CUR_H : 0];
+    },
+    set() {},
+  });
+  // 插到「选择 LoRA」下拉的正下方（serialize:false，不影响 widgets_values 顺序）
+  const arr = node.widgets || [];
+  const idx = arr.indexOf(widget);
+  if (idx >= 0) arr.splice(idx, 1);
+  const lp = arr.findIndex((w) => w?.name === "lora_pick");
+  arr.splice(lp >= 0 ? lp + 1 : arr.length, 0, widget);
+  node._odWcLoraCur = { widget, el };
+  syncLoraCurVisibility(node);
+  renderLoraCur(node);
+  return widget;
+}
+
+// 只读行只在 LoRA 页存在：其它页连可见性带行高一起收掉
+function syncLoraCurVisibility(node) {
+  const cur = node?._odWcLoraCur;
+  if (!cur) return;
+  const show = isLoraPage(node);
+  cur.el.style.display = show ? "" : "none";
+  const w = cur.widget;
+  if (!w) return;
+  // 双写 _visibility 与 options.surfaces（Nodes 2.0 每次 options 变动都会重算可见性）
+  const vis = w._visibility || (w._visibility = {});
+  vis.surfaces = vis.surfaces || {};
+  vis.surfaces.canvas = show ? "shown" : "never";
+  vis.surfaces.vueNode = show ? "shown" : "never";
+  vis.surfaces.panel = "never";
+  try {
+    if (w.options) {
+      w.options.surfaces = {
+        canvas: show ? "shown" : "never",
+        vueNode: show ? "shown" : "never",
+        panel: "never",
+      };
+    }
+  } catch (_) {}
+}
+
+function renderLoraCur(node) {
+  const cur = node?._odWcLoraCur;
+  if (!cur?.el) return;
+  const text = loraCurrentLine({
+    page: currentPageId(node.properties),
+    loraMode: wv(node, "lora_mode", "不使用"),
+    loraName: wv(node, "lora_name", ""),
+    loraDir: wv(node, "lora_dir", "（全部）"),
+    loraCustom: wv(node, "lora_custom", ""),
+    lastAdded: node._odWc?.lastCustom || "",
+  });
+  if (cur.el.textContent !== text) cur.el.textContent = text;
+  if (cur.el.title !== text) cur.el.title = text;
+  cur.el.classList.toggle("od-wc-loracur-warn", /未选|不挂/.test(text));
 }
 
 // 手势标志 + 松手统一校正（两引擎通用，不必知道 resize 手柄在哪）

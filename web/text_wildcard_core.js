@@ -37,8 +37,7 @@ export function buildStatusLines(f = {}) {
   const cursor = f.cursor != null ? `游标 ${f.cursor}` : "游标 -";
   const lm = f.loraMode || "不使用";
   lines.push(`${cursor} ｜ LoRA ${lm === "不使用" ? "关" : (f.loraText || lm)}`);
-  // LoRA 页「当前」只读状态行（纯展示，不参与任何写入/校验）
-  if (f.loraCurrent) lines.push(String(f.loraCurrent));
+  if (f.loraEnabled) lines.push(String(f.loraEnabled));
   if (f.last) lines.push(`最近：${f.last}`);
   if (f.batchProgress) lines.push(f.batchProgress);
   const warns = [];
@@ -295,7 +294,7 @@ export function loraDirOptions({ dirs = [], current = "", allDir = "（全部）
   return out;
 }
 
-// —— LoRA 页「当前」只读状态行（纯展示，不写任何控件值）——
+// —— LoRA 页「当前」只读行（纯展示，不写任何控件值；只在 LoRA 页输出）——
 // 固定：当前：<lora_name>；目录类：当前：<目录>（模式），（全部）→ 当前：（全部 LoRA）；
 // 自定义列表：当前：已加入 <最近追加>（共 N 项） 或 当前：自定义列表 N 项；不使用：当前：不挂 LoRA。
 export function loraStatusText({ loraMode, loraName, loraDir, loraCustom, lastAdded = "", allDir = "（全部）" } = {}) {
@@ -313,6 +312,23 @@ export function loraStatusText({ loraMode, loraName, loraDir, loraCustom, lastAd
   const d = String(loraDir == null ? "" : loraDir).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").trim();
   if (!d || d === allDir) return "当前：（全部 LoRA）";
   return `当前：${d}（${mode}）`;
+}
+
+// 该行只在 LoRA 页输出：返回 "" 表示「不输出、也不占位」（其它页不留空行）
+export function loraCurrentLine({ page, ...rest } = {}) {
+  if (page !== "lora") return "";
+  return loraStatusText(rest);
+}
+
+// 第一页（词库与取值）状态面板里的一句提醒：LoRA 已启用 + 模式名，简短一行；不使用时不显示。
+export function loraEnabledLine({ loraMode, loraCustom } = {}) {
+  const mode = normalizeComboValue(loraMode, LORA_MODES, "不使用");
+  if (mode === "不使用") return "";
+  if (mode === LORA_MODE_CUSTOM) {
+    const n = parseCustomLoraList(loraCustom).length;
+    return `LoRA：已启用（${mode} ${n} 项）`;
+  }
+  return `LoRA：已启用（${mode}）`;
 }
 
 // 批次暂停相关：进度文案 / 按钮可用矩阵 / 三处确认文案（纯逻辑，Node 可直接测）
