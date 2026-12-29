@@ -110,26 +110,106 @@ export function appendWildcardRef(template, path, sep = ", ") {
   return t + `__${p}__` + sep;
 }
 
-// 「添加通配符」下拉的选项（一棵树，目录与文件混在一起）：
-//   首项空串占位（选完自动复位）；dirWhole=true 时目录追加「/（整个目录）」叶子（可点选 =
-//   整个目录当词库：随机取一行、批量逐行），false 时目录只当分组标题、只能点具体文件。
-// 「添加通配符」下拉的选项：空占位 + 每个目录一个 `<目录>/（整个目录）` 叶子 + 每个文件。
-// 目录叶子固定提供（等于「整个目录当词库」：随机取一行、批量时逐行）；
-// 目录名的树形分组由前端 combo 按 `/` 自动折叠，叶子才是可点选项。
-export function buildAddOptions({ dirs = [], files = [], wholeDir = "（整个目录）" } = {}) {
+// —— 下拉逐级下钻 ——
+// 两个下拉（添加通配符 / 选择 LoRA）都不再一次性铺全量清单，只给「当前层」：
+//   空占位 → ↑ 返回上级（不在根时）→ ▸ 子目录（点了进下一层，不写值）
+//   → <当前层>/（整个目录）（不在根时，点了按「整个目录」取值）→ 本层文件（点了按原语义取值）
+// 选项值仍是完整相对路径，引擎与老工作流完全不受影响。
+export const NAV_UP = "↑ 返回上级";
+export const NAV_DIR_PREFIX = "▸ ";
+
+function relNorm(s) {
+  return String(s == null ? "" : s).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+// 上一级目录键（"a/b" → "a"，"a" → ""）
+export function parentDir(cwd) {
+  const c = relNorm(cwd);
+  const i = c.lastIndexOf("/");
+  return i <= 0 ? "" : c.slice(0, i);
+}
+
+// 当前层选项：只列 cwd 的直接子目录 + 本层文件；cwd 非空时再给「↑ 返回上级」与「（整个目录）」
+export function buildLevelOptions({ cwd = "", dirs = [], files = [], current = "",
+                                    wholeDir = "（整个目录）", upText = NAV_UP,
+                                    dirPrefix = NAV_DIR_PREFIX } = {}) {
+  const at = relNorm(cwd);
+  const prefix = at ? `${at}/` : "";
   const out = [""];
-  const ds = Array.isArray(dirs) ? dirs : [];
-  const fs = Array.isArray(files) ? files : [];
-  for (const d of ds) {
-    const s = String(d == null ? "" : d).trim();
-    if (s) out.push(`${s}/${wholeDir}`);
+  if (at) out.push(upText);
+  const seen = new Set();
+  for (const raw of Array.isArray(dirs) ? dirs : []) {
+    const d = relNorm(raw);
+    if (!d || d === at || !d.startsWith(prefix)) continue;
+    const rest = d.slice(prefix.length);
+    if (!rest || rest.includes("/")) continue;      // 只列下一层
+    const row = dirPrefix + d;
+    if (seen.has(row)) continue;
+    seen.add(row);
+    out.push(row);
   }
-  for (const f of fs) {
-    const s = String(f == null ? "" : f).trim();
-    if (s) out.push(s);
+  if (at) {
+    const leaf = `${at}/${wholeDir}`;
+    if (!seen.has(leaf)) {
+      seen.add(leaf);
+      out.push(leaf);
+    }
   }
+  for (const raw of Array.isArray(files) ? files : []) {
+    const f = relNorm(raw);
+    if (!f || f === at || !f.startsWith(prefix)) continue;
+    if (f.slice(prefix.length).includes("/")) continue;   // 只列本层文件
+    if (seen.has(f)) continue;
+    seen.add(f);
+    out.push(f);
+  }
+  // 当前值兜底：老工作流/手工改的值即使不在本层，也留在选项里（前端判「不可用」会拦住执行）
+  const cur = current == null ? "" : String(current);
+  if (cur && !out.includes(cur)) out.push(cur);
   return out;
 }
+
+// 下拉里点到的值是什么：{up:true}=返回上级；{dir:"a/b"}=进入该层；null=普通取值
+export function navTarget(value, { upText = NAV_UP, dirPrefix = NAV_DIR_PREFIX } = {}) {
+  const v = String(value == null ? "" : value);
+  if (!v) return null;
+  if (v === upText) return { up: true, dir: "" };
+  if (v.startsWith(dirPrefix)) return { up: false, dir: relNorm(v.slice(dirPrefix.length)) };
+  return null;
+}
+
+// 从文件全量清单反推所有父目录（逐级），供 LoRA 侧下钻使用
+export function loraDirsFromNames(names = []) {
+  const dirs = new Set();
+  for (const raw of Array.isArray(names) ? names : []) {
+    const s = relNorm(raw);
+    if (!s) continue;
+    const parts = s.split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+  }
+  return Array.from(dirs).sort();
+}
+
+// 清单签名（长度 + 逐字符滚动哈希）：用于「没变化就不重建选项」的判定
+export function listSignature(list) {
+  const arr = Array.isArray(list) ? list : [];
+  let h = 5381;
+  for (let i = 0; i < arr.length; i++) {
+    const s = String(arr[i]);
+    h = ((h * 33) ^ s.length) >>> 0;
+    for (let j = 0; j < s.length; j++) h = ((h * 33) ^ s.charCodeAt(j)) >>> 0;
+  }
+  return `${arr.length}:${h.toString(36)}`;
+}
+
+// 签名一致 → 直接复用上一份数组对象（不触发前端下拉重渲染）；否则用新数组
+export function reuseList({ prev = null, prevSig = "", next = null } = {}) {
+  const values = Array.isArray(next) ? next : [];
+  const sig = listSignature(values);
+  if (Array.isArray(prev) && prevSig && sig === prevSig) return { values: prev, sig, reused: true };
+  return { values, sig, reused: false };
+}
+
 
 // 自定义 LoRA 列表（LoRA 模式=自定义列表）：解析与追加都是纯逻辑，前端只负责取控件值。
 // 解析规则与引擎 wildcard_engine._parse_custom_loras 一致：
@@ -183,24 +263,9 @@ export function appendCustomLora(text, name, sep = ", ") {
   return { text: next, added: true, reason: "", name: nm };
 }
 
-// —— LoRA 共用一个树形下拉（替代旧的「LoRA 目录 / LoRA 名称 / 添加到列表」三个控件）——
-// 选项 = 空占位 + 每个目录一个 `<目录>/（整个目录）` 叶子 + 每个文件（原名原样）。
-// 目录集合从文件清单里反推（只看 `/` 之前的层级），不用后端再开接口。
-export function buildLoraPickOptions({ names = [], wholeDir = "（整个目录）" } = {}) {
-  const out = [""];
-  const dirs = new Set();
-  const files = [];
-  for (const raw of Array.isArray(names) ? names : []) {
-    const s = String(raw == null ? "" : raw).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!s) continue;
-    files.push(s);
-    const parts = s.split("/");
-    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
-  }
-  for (const d of Array.from(dirs).sort()) out.push(`${d}/${wholeDir}`);
-  for (const f of files) out.push(f);
-  return out;
-}
+// —— LoRA 共用一个下拉（替代旧的「LoRA 目录 / LoRA 名称 / 添加到列表」三个控件）——
+// A 方案：不再一次性放全量文件，改为按当前层构建（见 buildLevelOptions）：
+// 目录集合从全量文件清单反推（loraDirsFromNames），下钻只是换 cwd，不需要新接口。
 
 // 点选一项 → 该干什么（纯逻辑，前端只负责把结果写回控件）。
 // 返回 { kind, dir, file, notice }：
@@ -239,12 +304,13 @@ export function decideLoraPick({ loraMode, value, wholeDir = "（整个目录）
 }
 
 // 切到某个 LoRA 模式后，这个下拉「点目录 / 点文件」分别会发生什么（给状态行/提示用）
+// 逐级下钻后：「▸ 目录」一律是进入下一层（不写值），「（整个目录）」才是按目录取值。
 export function loraPickHint(loraMode) {
   const mode = normalizeComboValue(loraMode, LORA_MODES, "不使用");
-  if (mode === LORA_MODE_CUSTOM) return "自定义列表：点文件追加进列表，点目录只提示";
-  if (mode === "固定") return "固定：点文件写入 LoRA 名称，点目录只提示";
+  if (mode === LORA_MODE_CUSTOM) return "自定义列表：点文件追加进列表，点「▸ 目录」进入下一层，「（整个目录）」只提示";
+  if (mode === "固定") return "固定：点文件写入 LoRA 名称，点「▸ 目录」进入下一层";
   if (mode === "目录随机" || mode === "目录批量" || mode === "目录轮转") {
-    return `${mode}：点目录写入 LoRA 目录，点文件取它所在目录`;
+    return `${mode}：点「（整个目录）」或文件写入目录，点「▸ 目录」进入下一层`;
   }
   return "不使用：选择下拉暂不生效";
 }

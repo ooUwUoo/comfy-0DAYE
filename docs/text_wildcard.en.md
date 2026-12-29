@@ -12,9 +12,9 @@ A tab bar inside the node; each tab remembers its own height (saved with the wor
 
 | Tab | Contents |
 |---|---|
-| 词库与取值 (default) | template, add-wildcard tree, pick mode, seed (with generate control), max tasks; below it the status panel and 11 buttons (8 in the main row + a pause/resume/abandon row) |
+| 词库与取值 (default) | template, add-wildcard drill-down combo (`▸ dir` to enter, `↑ 返回上级` to go up, `（整个目录）` leaf, files at this level), pick mode, seed (with generate control), max tasks; below it the status panel and 11 buttons (8 in the main row + a pause/resume/abandon row) |
 | 高级与派发 | max depth, sequence scope, batch source, fixed line index, state key, CLIP weight, dispatch index, dispatch cursor, dispatch mode, clean-on-stop, clean-on-error |
-| LoRA | LoRA mode, count and count mode, min/max count, pick LoRA (tree), custom LoRA list, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger layout/separator, dynamic trigger port, LoRA seed offset |
+| LoRA | LoRA mode, count and count mode, min/max count, pick LoRA (drill-down, same ▸ dir / ↑ 返回上级 / （整个目录） semantics as add-wildcard), custom LoRA list, weight mode, weight, weight bounds, weight jitter, trigger switch, trigger layout/separator, dynamic trigger port, LoRA seed offset |
 
 Widgets converted into input sockets stay visible on every tab (otherwise the link endpoint would vanish); hidden widgets keep their values and serialize normally.
 Hover a tab to see what it holds.
@@ -48,7 +48,7 @@ Wildcard file rules:
 
 ## Word list roots
 
-Scanned automatically (the 添加通配符 tree dropdown lists every directory and file as a root-relative path, directories as `…/（整个目录）` leaves):
+Scanned automatically (the 添加通配符 drill-down dropdown shows one level at a time; each level lists subdirectories, the `…/（整个目录）` leaf and the files at that level, all as root-relative paths):
 
 1. `ComfyUI/user/0DAYE/wildcards` (created on demand) — put your own lists here; survives plugin updates.
 2. `wildcards/` inside the plugin folder (shipped with the plugin and created on demand; `example/示例词库.txt` shows the syntax).
@@ -65,7 +65,7 @@ Scanned automatically (the 添加通配符 tree dropdown lists every directory a
 
 The index has a 2-second TTL; press **刷新词库** on the panel to rescan immediately. Key matching order: full relative path → file stem → path suffix, compared ASCII-lowercased with spaces turned into hyphens (`Char Roles/My File.txt` → `char-roles/my-file`).
 
-A root that has subdirectories is listed as **`root/（整个目录）`** plus its subdirectories: the tree dropdown groups values by `/`, so also listing the bare root would show a group header and a same-named leaf (looks duplicated).
+The dropdown drills down level by level: once you enter a level you get its subdirectories, the `<current level>/（整个目录）` leaf and its files. The root level has no bare-root leaf — to use a whole root as one pool, enter that root and pick `root/（整个目录）`.
 
 ### Legacy keys from older workflows
 
@@ -147,10 +147,16 @@ Buttons: 刷新词库 / 重新统计 / 重置轮转 / 批量排队 / 停止本�
 
 ## Add-wildcard and output preview
 
-- **添加通配符 (add wildcard)** — the combo right below the template is a directory tree (directories and files mixed in one tree, grouped by `/`; directories show up as leaves suffixed with `/（整个目录）`). Picking a **file** appends `__file_path__, ` to the template; picking a **directory** appends `__dir_path__, ` (the whole directory acts as one wildcard pool: one random line, or line-by-line in batch mode). Each pick **accumulates** without overwriting and auto-appends `, ` — the Impact-style "click to add" flow, with directories addable and addable multiple times.
-- **Directories and files live in one tree**: a directory leaf (`…/（整个目录）`) appends `__dir__` (whole directory as the library: one random line, or every line in batch mode); a file appends `__file__`.
+- **添加通配符 (add wildcard)** — the combo right below the template shows **one level at a time** (drill-down), so even thousands of files stay snappy:
+  - **Root level**: only top-level directories (`▸ name`) plus files sitting at the root.
+  - **Click `▸ name`**: enter that directory (writes nothing). Inside, the first row is `↑ 返回上级` (go up one level), followed by subdirectories, the `<current dir>/（整个目录）` leaf, and this level's files.
+  - **Click the `（整个目录）` leaf**: appends `__dir_path__, ` (whole directory as one wildcard pool: one random line, or every line in batch mode).
+  - **Click a file**: appends `__file_path__, `.
+  - Each pick **accumulates** without overwriting and auto-appends `, ` — the Impact-style "click to add" flow, directories included and repeatable. The combo resets to the empty placeholder after every pick; the level lives with the node (a reloaded workflow starts at the root again — paths already written into the template are unaffected).
+- **「选择 LoRA」 (pick LoRA, LoRA tab) uses the same drill-down**: `▸ 目录` enters a level, `↑ 返回上级` goes back, `（整个目录）` picks the whole directory, files follow the current LoRA mode (fixed = write the name, custom list = append, directory modes = use the file's directory).
 - **输出预览 (output preview)** — shows the resolved result for the current settings (first item, plus "本批共 N 条" when batching). It is a read-only dry-run (does not advance the sequential/line-by-line cursor) and refreshes when you hit 重新统计 or 刷新词库.
 - The node is a **pure text node**: every input has a default, so it produces output **without any upstream connection** (just pick a library with 「添加通配符」 to write it into the template).
+- **List cache**: the full wildcard / LoRA lists are shared page-wide (30 s TTL, one request for all nodes; unchanged lists do not rebuild the dropdowns). Use 刷新词库 right after adding libraries or LoRAs.
 
 ## Pause and resume (finished items are never re-run)
 

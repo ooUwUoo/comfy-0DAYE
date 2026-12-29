@@ -24,8 +24,9 @@ import {
   PAGES, PAGE_WIDGETS, currentPageId, pageOfWidget, pageHeightKey, pageTargetH,
   mergeOptions, PICK_MODES, DEFAULT_PICK_MODE, normalizeComboValue, guardText, maxTasksIdleText,
   batchProgressText, batchButtonState, pauseConfirmText, resumeConfirmText, abandonConfirmText,
-  appendWildcardRef, buildAddOptions, pickModeHint, appendCustomLora,
-  buildLoraPickOptions, decideLoraPick, loraPickHint, HIDDEN_WIDGETS,
+  appendWildcardRef, buildLevelOptions, pickModeHint, appendCustomLora,
+  decideLoraPick, loraPickHint, HIDDEN_WIDGETS, navTarget, parentDir,
+  loraDirsFromNames, reuseList, NAV_UP, NAV_DIR_PREFIX,
   canonicalLoraPath, loraNameOptions, loraDirOptions, loraCurrentLine, loraEnabledLine,
 } from "./text_wildcard_core.js";
 
@@ -379,14 +380,164 @@ function setWidgetValue(node, name, value) {
   return true;
 }
 
-// —— 词库清单刷新（刷新词库按钮 / 节点创建）——
+// —— 全量清单共享缓存（方案 D）——
+// 之前每个节点创建/加载各拉一遍 /dirs、/tree、/lora_names（每节点 ≈800KB），且每次重建
+// 都是新数组。现在：模块级共享 + 30 秒 TTL + 同签名复用同一数组对象，未过期不重复请求。
+const LIST_TTL = 30000;      // 全量清单缓存时长（点「刷新词库」强制失效）
+const LIST_DEBOUNCE = 150;   // 新建/加载/按钮三处触发合并窗口
+const LISTS = {
+  tree: { at: 0, sig: "", dirs: [], files: [], dirSig: "", fileSig: "" },
+  lora: { at: 0, sig: "", names: [], dirs: [], nameSig: "" },
+  dirs: { at: 0, data: null },
+};
+const INFLIGHT = { tree: null, lora: null, dirs: null };
+
+function listFresh(bucket) {
+  return !!bucket && bucket.at > 0 && Date.now() - bucket.at < LIST_TTL;
+}
+
+async function sharedFetch(kind, url, apply) {
+  if (INFLIGHT[kind]) return INFLIGHT[kind];
+  const p = (async () => {
+    const r = await app.api.fetchApi(url);
+    if (!r.ok) throw new Error(String(r.status));
+    return apply(await r.json());
+  })();
+  INFLIGHT[kind] = p;
+  try {
+    return await p;
+  } finally {
+    if (INFLIGHT[kind] === p) INFLIGHT[kind] = null;
+  }
+}
+
+// /wildcard/dirs（词库根概要 + LoRA 目录 + 缺失根）
+async function fetchDirsShared(force) {
+  if (!force && listFresh(LISTS.dirs)) return LISTS.dirs.data;
+  return sharedFetch("dirs", `/comfy_0DAYE/wildcard/dirs?refresh=${force ? 1 : 0}`, (d) => {
+    LISTS.dirs = { at: Date.now(), data: d };
+    return d;
+  });
+}
+
+// /wildcard/tree（全量目录 + 全量词库文件；签名一致则复用同一数组）
+async function fetchTreeShared(force) {
+  if (!force && listFresh(LISTS.tree)) return LISTS.tree;
+  return sharedFetch("tree", "/comfy_0DAYE/wildcard/tree", (d) => {
+    const prev = LISTS.tree;
+    const dirs = reuseList({ prev: prev.dirs, prevSig: prev.dirSig,
+                             next: Array.isArray(d?.dirs) ? d.dirs : [] });
+    const files = reuseList({ prev: prev.files, prevSig: prev.fileSig,
+                              next: Array.isArray(d?.files) ? d.files : [] });
+    LISTS.tree = {
+      at: Date.now(),
+      sig: `${dirs.sig}|${files.sig}`,
+      dirs: dirs.values, files: files.values,
+      dirSig: dirs.sig, fileSig: files.sig,
+    };
+    return LISTS.tree;
+  });
+}
+
+// /wildcard/lora_names（全量 LoRA 清单；目录由清单反推，下钻只换 cwd 不再请求）
+async function fetchLoraShared(force) {
+  if (!force && listFresh(LISTS.lora)) return LISTS.lora;
+  return sharedFetch("lora", "/comfy_0DAYE/wildcard/lora_names?dir=", (d) => {
+    const prev = LISTS.lora;
+    const names = reuseList({ prev: prev.names, prevSig: prev.nameSig,
+                              next: Array.isArray(d?.names) ? d.names.filter((x) => x) : [] });
+    LISTS.lora = {
+      at: Date.now(),
+      sig: names.sig,                    // 目录由名称反推，签名只需覆盖名称
+      names: names.values,
+      dirs: names.reused ? prev.dirs : loraDirsFromNames(names.values),
+      nameSig: names.sig,
+    };
+    return LISTS.lora;
+  });
+}
+
+// 当前层选项（同数据签名 + 同 cwd → 复用同一个数组对象，不触发前端重渲染）
+function levelOptions(node, which) {
+  const st = node._odWc;
+  const cwd = st?.cwd?.[which] || "";
+  const src = which === "add" ? LISTS.tree : LISTS.lora;
+  const key = `${which}|${src.sig}|${cwd}`;
+  const cache = st?.levelCache || {};
+  if (cache[which]?.key === key) return cache[which].values;
+  const values = buildLevelOptions({
+    cwd,
+    dirs: which === "add" ? LISTS.tree.dirs : LISTS.lora.dirs,
+    files: which === "add" ? LISTS.tree.files : LISTS.lora.names,
+    wholeDir: WHOLE_DIR,
+  });
+  if (st) {
+    st.levelCache = cache;
+    cache[which] = { key, values };
+  }
+  return values;
+}
+
+// 把缓存里的清单铺到本节点控件上：只有签名/层级变化时才赋值（未变直接跳过）
+function applyListOptions(node) {
+  const st = node._odWc;
+  if (!st) return;
+  st.cwd = st.cwd || { add: "", lora: "" };
+  st.optSig = st.optSig || {};
+  const add = levelOptions(node, "add");
+  st.addWildcardOptions = add;
+  if (st.optSig.add !== (st.levelCache.add?.key || "")) {
+    setWidgetOptions(node, "add_wildcard", add);
+    st.optSig.add = st.levelCache.add?.key || "";
+  }
+  const lora = levelOptions(node, "lora");
+  st.loraPickOptions = lora;
+  if (st.optSig.lora !== (st.levelCache.lora?.key || "")) {
+    setWidgetOptions(node, "lora_pick", lora);
+    st.optSig.lora = st.levelCache.lora?.key || "";
+  }
+  // 隐藏内部值仍是「全量 ∪ 当前值」：值域不能收窄，否则前端判「不可用」直接拦住执行
+  const names = loraNameOptions({ names: LISTS.lora.names, current: wv(node, "lora_name", "") });
+  if (st.optSig.name !== `${LISTS.lora.nameSig}`) {
+    setWidgetOptions(node, "lora_name", names);
+    st.optSig.name = `${LISTS.lora.nameSig}`;
+  } else {
+    // 当前值可能刚被改（全量清单没变）：只在值掉出选项时补一次
+    const w = widgetOf(node, "lora_name");
+    const cur = wv(node, "lora_name", "");
+    if (w?.options && cur && !(w.options.values || []).includes(cur)) {
+      setWidgetOptions(node, "lora_name", names);
+    }
+  }
+  renderLoraCur(node);
+}
+
+// 下钻：切层 → 重建本层选项 → 下拉复位为空占位
+function gotoLevel(node, which, dir) {
+  const st = node._odWc;
+  if (!st) return "";
+  st.cwd = st.cwd || { add: "", lora: "" };
+  st.cwd[which] = String(dir == null ? "" : dir);
+  const ctl = which === "add" ? "add_wildcard" : "lora_pick";
+  setWidgetValue(node, ctl, "");
+  const w = widgetOf(node, ctl);
+  if (w?.options) {
+    const opts = which === "add" ? st.addWildcardOptions : st.loraPickOptions;
+    w.options.values = (Array.isArray(opts) ? opts : [""]).slice();
+  }
+  applyListOptions(node);
+  return st.cwd[which];
+}
+
+// —— 词库清单刷新（刷新词库按钮 / 节点创建 / 加载 / 引擎恢复）——
 async function refreshDirs(node, force, silent) {
   const st = node._odWc;
   if (!st) return;
   try {
-    const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/dirs?refresh=${force ? 1 : 0}`);
-    if (!r.ok) throw new Error(String(r.status));
-    const d = await r.json();
+    if (force) {
+      LISTS.tree.at = 0; LISTS.lora.at = 0; LISTS.dirs.at = 0;
+    }
+    const d = await fetchDirsShared(force);
     if (Array.isArray(d?.dirs) && d.dirs.length) st.stat.files = d.file_count;
     if (Array.isArray(d?.lora_dirs)) {
       // 当前值若已被删掉/改名（或来自树形下拉的 / 写法），补进选项里保持选中，不回落到（全部）
@@ -395,17 +546,28 @@ async function refreshDirs(node, force, silent) {
     }
     // 配置了但当前不存在的词库根（路径写错 / 目录被删 / 移动硬盘没插）
     st.missingRoots = Array.isArray(d?.missing) ? d.missing : [];
-    await refreshTree(node);
-    await refreshLoraNames(node);
-    if (!silent) node._odWc.last = force ? "已刷新词库清单" : "";
+    await Promise.all([fetchTreeShared(force), fetchLoraShared(force)]);
+    applyListOptions(node);
+    if (!silent) st.last = force ? "已刷新词库清单" : "";
     scheduleCount(node, 0);
   } catch (e) {
     if (!silent) {
-      node._odWc.last = `刷新词库失败（${e?.message || e}）：后端路由不可用或请求超时——请确认后端已加载本插件后重试`;
+      st.last = `刷新词库失败（${e?.message || e}）：后端路由不可用或请求超时——请确认后端已加载本插件后重试`;
     }
     try { console.debug("[0daye/wc] refreshDirs 失败", e); } catch (_) {}
     renderStatus(node);
   }
+}
+
+// 新建/加载期合并触发：150ms 内多次调用只发一轮（并走共享缓存）
+function scheduleRefresh(node) {
+  const st = node?._odWc;
+  if (!st) return;
+  clearTimeout(st.refreshTimer);
+  st.refreshTimer = setTimeout(() => {
+    st.refreshTimer = 0;
+    refreshDirs(node, false, true);
+  }, LIST_DEBOUNCE);
 }
 
 // —— 添加通配符：把选中项（文件或目录）追加成 __路径__ + ", "，累加不覆盖 ——
@@ -415,22 +577,6 @@ function insertWildcard(node, path) {
   setWidgetValue(node, "template", appendWildcardRef(wv(node, "template", ""), p));
   scheduleCount(node, 0);
   renderStatus(node);
-}
-
-async function refreshTree(node) {
-  try {
-    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/tree");
-    if (!r.ok) return;
-    const d = await r.json();
-    const dirs = Array.isArray(d?.dirs) ? d.dirs : [];
-    const files = Array.isArray(d?.files) ? d.files : [];
-    // 目录叶子固定提供（整个目录当词库）；目录本身作为 combo 的树形分组头由前端自动生成
-    const mixed = buildAddOptions({ dirs, files, wholeDir: WHOLE_DIR });
-    setWidgetOptions(node, "add_wildcard", mixed);
-    // 记下选项，选完复位时用（重铺新数组触发 Vue 下拉重渲染回到空占位）
-    const st = node._odWc;
-    if (st) st.addWildcardOptions = mixed;
-  } catch (_) {}
 }
 
 // —— 输出预览：只读解析（dry_run，不推进游标），显示第 1 条 + 总条数 ——
@@ -472,40 +618,30 @@ async function resolvePreview(node) {
   }
 }
 
-async function refreshLoraNames(node) {
-  const st = node._odWc;
-  // 请求序号：晚到的旧响应直接丢弃，避免覆盖用户刚点选的值
-  const seq = st ? (st.loraSeq = (st.loraSeq || 0) + 1) : 0;
-  try {
-    // 一次拿全量清单：树形下拉要用全部（目录由前端按 `/` 反推），
-    // 隐藏的 lora_name 也直接用全量清单（不再按目录过滤）。
-    const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/lora_names?dir=");
-    if (!r.ok) return;
-    const d = await r.json();
-    if (!Array.isArray(d?.names)) return;
-    if (st && st.loraSeq !== seq) return;
-    const all = d.names.filter((x) => x);
-    // lora_name 是隐藏内部值：选项恒为「全量清单 ∪ 当前值」，不按 lora_dir 收窄
-    // （收窄会让已选值掉出选项集合，前端判为「不可用」直接拦住执行）。
-    // 当前值在「此刻」重读：异步期间用户可能刚点完一项，不能用进入函数时捕获的旧值。
-    const names = loraNameOptions({ names: all, current: wv(node, "lora_name", "") });
-    setWidgetOptions(node, "lora_name", names);
-    setWidgetOptions(node, "lora_pick",
-      buildLoraPickOptions({ names: all, wholeDir: WHOLE_DIR }));
-  } catch (_) {}
-}
-
-// 树形下拉点选：按当前 LoRA 模式决定写 lora_custom / lora_name / lora_dir，写完复位成空
+// 下拉点选：先判断是不是「下钻导航」，再按当前 LoRA 模式决定写 lora_custom / lora_name / lora_dir
 function pickLora(node) {
   const st = node._odWc;
   const v = wv(node, "lora_pick", "");
   if (!v) return;
+  const nav = navTarget(v, { upText: NAV_UP, dirPrefix: NAV_DIR_PREFIX });
+  if (nav) {
+    const dir = nav.up ? parentDir(st?.cwd?.lora || "") : nav.dir;
+    gotoLevel(node, "lora", dir);
+    const msg = nav.up ? `已返回上级：${dir || "（根）"}` : `已进入目录：${dir}`;
+    if (st) st.last = msg;
+    toastMsg(node, `${msg}（点「${NAV_UP}」可回上层）`, "info");
+    renderStatus(node);
+    return;
+  }
   const act = decideLoraPick({ loraMode: wv(node, "lora_mode", "不使用"), value: v, wholeDir: WHOLE_DIR });
   const reset = () => {
     setWidgetValue(node, "lora_pick", "");
     const w = widgetOf(node, "lora_pick");
     // 选项重铺成新数组：双引擎下拉都靠它回到空占位，才能连续点选
-    if (w?.options) w.options.values = (Array.isArray(w.options.values) ? w.options.values : [""]).slice();
+    if (w?.options) {
+      const opts = node._odWc?.loraPickOptions;
+      w.options.values = (Array.isArray(opts) ? opts : [""]).slice();
+    }
   };
   if (act.kind === "append") {
     const res = appendCustomLora(wv(node, "lora_custom", ""), act.file);
@@ -545,7 +681,6 @@ function pickLora(node) {
     if (st) st.last = act.notice || `已写入 LoRA 目录：${v}`;
     if (act.notice) toastMsg(node, act.notice, "info");
     renderStatus(node);
-    refreshLoraNames(node);
     reset();
     return;
   }
@@ -1646,8 +1781,10 @@ function attachPanelInner(node) {
   p.countTimer = 0;
   p.statusEl = p.status;
   node._odWc = p;
-
-  refreshTree(node);
+  // 初始层标记：两个逐级下拉都从「根」开始（真实清单由 scheduleRefresh 拉取后铺开）
+  p.cwd = { add: "", lora: "" };
+  p.levelCache = {};
+  p.optSig = {};
 
   const widget = node.addDOMWidget("0daye_wcpanel", "wcpanel", p.root, {
     serialize: false,
@@ -1834,12 +1971,22 @@ function hookWidgets(node) {
       const r = typeof orig === "function" ? orig.apply(this, arguments) : undefined;
       try {
         if (nm === "add_wildcard") {
-          // 目录树下拉：选中即插入 __路径__ + 逗号，再跳回空占位；本身就是「写模板」动作，
-          // 下面通用统计会重复触发，直接在这里走完插入与复位后返回。
+          // 目录逐级下拉：▸ 目录=进入下一层（不写值）；↑ 返回上级=回上层；
+          // 其余（文件 / 目录的「（整个目录）」叶子）=插入 __路径__ + 逗号，再跳回空占位。
           const st = node._odWc;
           if (st?.addingWildcard) return r;
           const v = wv(node, "add_wildcard", "");
           if (v) {
+            const nav = navTarget(v, { upText: NAV_UP, dirPrefix: NAV_DIR_PREFIX });
+            if (nav) {
+              const dir = nav.up ? parentDir(st?.cwd?.add || "") : nav.dir;
+              gotoLevel(node, "add", dir);
+              const msg = nav.up ? `已返回上级：${dir || "（根）"}` : `已进入目录：${dir}`;
+              if (st) st.last = msg;
+              toastMsg(node, `${msg}（点「${NAV_UP}」可回上层）`, "info");
+              renderStatus(node);
+              return r;
+            }
             const suffix = "/" + WHOLE_DIR;
             const path = v.endsWith(suffix) ? v.slice(0, -suffix.length) : v;
             insertWildcard(node, path);
@@ -1854,7 +2001,7 @@ function hookWidgets(node) {
           return r;
         }
         if (nm === "lora_pick") {
-          // 树形下拉：点目录/点文件写哪个值由当前 lora_mode 决定，本身已处理完，跳过通用统计
+          // 逐级下拉：点目录=进入下一层，点文件/整目录叶子按当前 lora_mode 写值，本身已处理完
           pickLora(node);
           return r;
         }
@@ -1862,13 +2009,12 @@ function hookWidgets(node) {
         // 手动编辑自定义列表 → 清掉「最近追加」，只读状态行回到「自定义列表 N 项」
         if (nm === "lora_custom" && node._odWc) node._odWc.lastCustom = "";
         renderStatus(node);
-        if (nm === "lora_dir") refreshLoraNames(node);
-        // LoRA 模式变化会改变「选择 LoRA」下拉的行为与提示 → 重算页高并刷新提示/候选清单
+        // LoRA 模式变化会改变「选择 LoRA」下拉的行为与提示 → 重算页高并刷新提示/本层选项
         if (nm === "lora_mode") {
           const page = currentPageId(node.properties);
           applyTabPage(node, page);
           applyPageSize(node, page);
-          refreshLoraNames(node);
+          applyListOptions(node);   // 只换本层选项（清单走共享缓存，不重复请求）
           const hint = loraPickHint(wv(node, "lora_mode", "不使用"));
           if (node._odWc) node._odWc.last = hint;
           toastMsg(node, hint, "info");
@@ -2014,7 +2160,7 @@ app.registerExtension({
           collapseFit(this);
         }
       }, 0);
-      setTimeout(() => refreshDirs(this, false, true), 0);
+      scheduleRefresh(this);   // 与 configure 的触发合并成一轮（150ms 去抖 + 共享缓存）
       return r;
     };
 
@@ -2051,8 +2197,8 @@ app.registerExtension({
       renderStatus(this);
       // 工作流加载：先按记录的页恢复可见性与该页高度（老工作流没有 odWcTab → 第一页）
       try { this._odWcTabs?.init?.(true); } catch (_) {}
-      // configure 后控件值才就位：同步一次目录清单并统计
-      setTimeout(() => refreshDirs(this, false, true), 0);
+      // configure 后控件值才就位：同步一次清单并统计（与 onNodeCreated 的触发合并去抖）
+      scheduleRefresh(this);
       return rc;
     };
 
@@ -2061,6 +2207,7 @@ app.registerExtension({
       try {
         if (this._odWc) {
           clearTimeout(this._odWc.countTimer);
+          clearTimeout(this._odWc.refreshTimer);
           this._odWc.countSeq++;
         }
       } catch (_) {}
