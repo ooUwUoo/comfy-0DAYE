@@ -53,7 +53,7 @@
 - **采样器识别**：inputs 同时有 `positive` / `negative` 之一 + `cfg` + `seed` / `noise_seed`（覆盖 KSampler / Advanced / SamplerCustom 及封包装）；从本节点向上 BFS，取最近一个。
 - **参数**（`seed` / `steps` / `cfg` / `sampler_name` / `scheduler` / `denoise`）：同名输入是链接就跟进（Seed 节点、KSamplerSelect），另沿 `sampler` / `scheduler` / `sigmas` / `guider` 结构链接跟进（BasicScheduler 等），深度 ≤ 5，跟进目标兜底读 value 控件。
 - **文本**：编码节点的 `text` 类控件直读；`conditioning` / `positive` / `negative` 结构链接可再深入一层（FluxGuidance 链）。`text` / `prompt` 载体链接只通往 Text Cache——优先读其运行时历史最新一条（同遍最终输出，含触发词前缀），历史为空再退回静态 `override_text`；LLM 节点不深挖（会读到错误控件而留空——请用 `positive_node_id` 填 ID 或 `positive_text` 接线）。ConditioningZeroOut 判空。
-- **模型 / LoRA**：沿采样器 `model` 链接线性走链（近→远 = 应用倒序，反转后 = 应用顺序）；认 `ckpt_name` / `unet_name` / `lora_name` 控件。哈希 = sha256 前 10 位（AutoV2），写 `<模型文件>.sha256` 边车缓存只算一次。
+- **模型 / LoRA**：沿采样器 `model` 链接线性走链（近→远 = 应用倒序，反转后 = 应用顺序）；认 `ckpt_name` / `unet_name` / `lora_name` 控件。哈希 = sha256 前 10 位（AutoV2）。**定位文件的顺序**：① 按控件值原样精确查 → ② 逐个补模型扩展名（`.safetensors/.sft/.ckpt/.pt/.pth/.bin/.gguf/.pt2/.pkl`）重试 → ③ 用 `folder_paths.get_filename_list` 的清单按「去扩展名文件名」索引匹配（忽略大小写与斜杠方向，允许省略所属子目录）。②③ 是为了兼容 LoraManager 那种**不带 `.safetensors`、只写文件名**的控件值与 `<lora:名:权重>` 标签（本机 ComfyUI 的 `get_full_path` 只做 `isfile` 精确匹配、不会自己补扩展名）。**哈希取值顺序**：`user/0DAYE/model_hashes` 侧车 → 模型旁 `<文件>.sha256` → 模型旁 `<去扩展名>.sha256`（LoraManager / WebUI 预览器写法，如 `Turbo-ANIMA-v4.sha256`）→ 都没有才整文件算一次并写侧车。
 
 ## 脱敏（`sanitize`）
 
@@ -66,6 +66,7 @@
 
 - A1111 参数串：正面提示词 + ` <lora:文件名:权重>` 内联标签 → `Negative prompt:` 行 → `Steps:, Sampler:, CFG scale:, Seed:, Size: WxH, Model hash:, Model:, Denoising strength:, Lora hashes:` 字段行（缺字段跳过；denoise=1 不写；`embed_lora` 关则 LoRA 两块都省略）
 - **LoRA 名称只写文件名**：`<lora:…>` 标签与 `Lora hashes:` 一律去目录（`\` 或 `/`）、去 `.safetensors` 等扩展名。提示词里已有的标签（来自通配符节点、LoraManager 完整路径模式或手写）落盘前统一归一；自动扫描到的同一 LoRA 不会重复追加。这样既是 Civitai/A1111 的通行写法，也不会把本地存放路径写进图片元数据。`Model:` 同样只写文件名（代价：不同子目录的同名 LoRA 会写成同一个标签，需要区分就直接给模型文件改名）。
+- **`Lora hashes:` 的条目从哪来**：② 自动扫描到的 LoRA（model 链 + LORA_STACK 侧链）＋ ① 正面提示词里 `<lora:…>` 标签的兜底补齐（LoraManager「LoRA 文本加载器」把 LoRA 写在 text 标签里，扫描器读不到，没有这层兜底就没有哈希字段）。去重按「去扩展名文件名」小写，**已有条目的权重与顺序不动**（标签权重始终以提示词里写的为准）；补进来的条目权重取标签里的值（`<lora:a:0.03>` → 0.03，`:clip` 第二权重与 LBW 段不影响取值，缺权重记 1.0）。格式固定为 `Lora hashes: "名: 10位hex, …"`（不加 `sha256:` 前缀，与 A1111 存图实测能被 CivitAI 识别的写法一致）。
 - PNG：`tEXt parameters`（`embed_parameters` 开时）；`embed_workflow` 开或原生模式再按官方 SaveImage 约定嵌 `prompt` + `extra_pnginfo` 各键（可拖回 ComfyUI 恢复工作流）
 - JPEG/WEBP：EXIF UserComment（0x9286），编码与 piexif/A1111 同约定（ASCII 前缀或 UNICODE 前缀 + UTF-16 带 BOM）；EXIF 单段约 64KB 限制，故不嵌工作流。同一张图的两种格式共用计数器编号。
 - 独立工作流 JSON（`save_workflow_json` 开时）：与图片同名 `.json`，内容取 `extra_pnginfo.workflow`（UI 格式，可拖回 ComfyUI 恢复）；经 `_sanitize_obj` 脱敏（与 PNG 内嵌同一套规则），写入失败只告警不中断。
@@ -97,4 +98,4 @@
 - 已适配的第三方 LoRA 加载器（自动追溯，无需配置）：标准 `LoraLoader` / WAS `LoRA Loader`、rgthree `Power Lora Loader`、LoraManager `Lora Loader (LoraManager)` / `LoRA Text Loader` / `Lora Randomizer` / `Lora Stacker`（含 LORA_STACK 堆栈透传与 `lora_stack` 链接跟进）——以上在采样器 model 链上或经 LORA_STACK 侧链；easy-use `easy loraStack` / `easy loraSwitcher`（经 `optional_lora_stack` 链接从 `easy loraStackApply` / `easy fullLoader` 跟进，堆栈可串联、上游先应用，`toggle` 关时本级停用；switcher 只收 `select` 选中槽）、easy `xyPlot` 的 LoRA 轴（`XY inputs: Lora` 节点经 `x_values`/`y_values` 链接跟进）；LoraManager `Lora Cycler` / `Lora Pool` 的实际条目靠运行时随机/轮选，静态拿不到——请用 `lora_override` 手动填；其它冷门加载器用 `model_node_id` 指定，或 `lora_override` 手动填
 - 冷门封装导致采样参数 / 模型 / LoRA 追溯不到 → `sampler_node_id` 指定采样器解析、`model_node_id` 指定模型来源节点、`lora_node_id` 指定 LoRA 来源节点（LoRA 加载器不在 model 链上时用），或直接用 `seed_override` / `steps_override` / `lora_override` 手动覆盖
 - 多条独立采样流水线时取离本节点最近的采样器；`sampler_node_id` 可显式指定，绕过该推断
-- 模型哈希首次计算读完整模型文件（数秒），之后命中边车缓存
+- 模型哈希首次计算读完整模型文件（数秒），之后命中边车缓存；LoRA 只跳过定位不到文件的那一条哈希（如文件已删/改名），其余照常写。一条哈希都算不出来时整行 `Lora hashes:` 省略（CivitAI 仍按提示词标签猜名字）

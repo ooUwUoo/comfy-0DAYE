@@ -14,7 +14,11 @@ Save Image MetaData —— 简洁版 CivitAI 兼容元数据保存节点 —— 
      经 FluxGuidance 等「结构节点」可再深入一层。文本由连线运行时生成（LLM 链）时静态读不到，
      请改用 positive_text / negative_text 端口手动接线（优先级最高）。
   4. 模型/LoRA：在采样器上游扫 ckpt_name / unet_name / lora_name 控件；
-     模型哈希 = sha256 前 10 位（AutoV2），结果写入 <模型文件>.sha256 边车缓存，只算一次。
+     模型/LoRA 哈希 = 文件 sha256 前 10 位（AutoV2），命中顺序：user/0DAYE/model_hashes 侧车 →
+     模型旁的 <文件>.sha256 / <去扩展名>.sha256（LoraManager 写法）→ 都没有才整文件算一次并写侧车。
+     定位文件时先按控件值精确查，失败再逐个补模型扩展名重试，最后按 folder_paths 文件清单做
+     「去扩展名文件名」索引（忽略大小写与斜杠方向、可省略所属子目录）。因此 LoraManager 那种
+     不带 .safetensors、只写文件名的控件值和 <lora:名:权重> 标签同样能算出哈希。
 
 CivitAI 兼容写法（A1111 格式参数串）：
   - PNG：tEXt 块 parameters=参数串；「完整」模式再嵌 prompt/workflow JSON（可拖回 ComfyUI 恢复工作流）。
@@ -22,6 +26,9 @@ CivitAI 兼容写法（A1111 格式参数串）：
   - LoRA 以 <lora:文件名:权重> 内联标签附在正面提示词后（CivitAI 解析点），另有 Lora hashes 字段。
     标签里的名称只写文件名：去目录、去模型扩展名（提示词里已有的标签同样会被归一化），
     既是 Civitai/A1111 的通行写法，也避免把本地存放路径写进图片元数据。
+    Lora hashes 的条目来源 = 扫描到的 LoRA + 正面提示词里 <lora:…> 标签的兜底补齐（去重按
+    去扩展名文件名小写，已有条目的权重不动）；某条定位不到文件就只跳过那一条的哈希，
+    一条都没有时整行省略（CivitAI 仍能按提示词标签猜名字）。
 
 已知边界（设计取舍，非 bug）：
   - LLM/文本缓存等运行时生成的提示词静态追溯不到 → 用 positive_text/negative_text 手动接线。
@@ -292,6 +299,19 @@ def lora_basename(name):
     return s
 
 
+def _lora_tag_weight(tail):
+    """<lora:名:权重> 的字段尾巴 → model 权重。tail 形如 ":0.8" / ":0.8:0.6" / ":lbw=…"；
+    取第一个能解析成数字的字段（LBW 等附加段自然跳过），都没有则按 A1111 惯例记 1.0。"""
+    if not tail:
+        return 1.0
+    for part in str(tail).lstrip(":").split(":"):
+        try:
+            return float(part.strip())
+        except (TypeError, ValueError):
+            continue
+    return 1.0
+
+
 def normalize_lora_tags(text):
     """把文本里所有 <lora:…> 标签的名称归一为文件名（权重 / LBW 等附加段原样保留）。
 
@@ -559,14 +579,88 @@ def _scan_models(prompt, sampler_id, fallback_order, start_node_id=None, lora_st
     return model_name, model_kind, loras
 
 
-def _find_model_path(filename, kinds):
+# 补扩展名重试的候选（顺序即优先级；与 _MODEL_EXTS 同源，另含 folder_paths 认得但标签不剥的两种）
+_HASH_EXT_CANDIDATES = (".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".pt2", ".pkl")
+
+
+def _name_index_key(filename):
+    """文件名 → 索引键：去目录、去扩展名、小写。
+    用 lora_basename 而不是 os.path.splitext：`xxx_v0.0.0-step00002000` 里的点不是扩展名，
+    splitext 会把它切成 `xxx_v0.0`，导致查不到文件、标签也写错。"""
+    s = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = lora_basename(s)
+    if base == s:
+        root, ext = os.path.splitext(s)
+        if ext.lower() in (".pt2", ".pkl"):
+            base = root  # 只有 folder_paths 认、_MODEL_EXTS 不剥的两种才真的按扩展名切
+    return base.lower()
+
+
+def _rel_index_key(rel):
+    """相对路径 → 索引键：目录原样保留（只统一斜杠与大小写），文件名去扩展名。"""
+    s = str(rel or "").replace("\\", "/").strip("/")
+    head, _, tail = s.rpartition("/")
+    tail = _name_index_key(tail)
+    return f"{head}/{tail}".lower() if head else tail
+
+
+def _filename_index_lookup(filename, kinds):
+    """按「去扩展名文件名」在 folder_paths 文件清单里查原始相对名（带扩展名、原始大小写）。
+    先比完整相对路径（同名不同目录时据此区分），再退回只比文件名（调用方省略了子目录）；
+    两者都忽略大小写与斜杠方向。清单本身有序，多候选时结果稳定（取先出现者）。"""
+    want_rel = _rel_index_key(filename)
+    want_base = _name_index_key(filename)
+    if not want_base:
+        return None
+    by_rel, by_base = {}, {}
     for kind in kinds:
         try:
-            p = folder_paths.get_full_path(kind, filename)
+            names = folder_paths.get_filename_list(kind)
+        except Exception:
+            continue
+        for rel in names:
+            by_rel.setdefault(_rel_index_key(rel), rel)
+            by_base.setdefault(_name_index_key(rel), rel)
+    return by_rel.get(want_rel) or by_base.get(want_base)
+
+
+def _find_model_path(filename, kinds):
+    """模型/LoRA 文件名 → 绝对路径，三级兜底，任一级命中即返回：
+      ① 原样精确匹配（标准 LoraLoader / rgthree 的控件值都带扩展名，一次就中）；
+      ② 逐个补模型扩展名重试（LoraManager 的 loras 控件与 <lora:名:权重> 标签都不带扩展名，
+         而本机 ComfyUI 的 get_full_path 只做 isfile 精确匹配、不会自己补扩展名）；
+      ③ 用 folder_paths 文件清单做「去扩展名文件名」索引（忽略大小写/斜杠方向、可省略子目录）。
+    都查不到返回 None（文件被删/改名等），调用方据此只跳过那一条的哈希。"""
+    name = str(filename or "").strip()
+    if not name:
+        return None
+    for kind in kinds:
+        try:
+            p = folder_paths.get_full_path(kind, name)
         except Exception:
             p = None
         if p:
             return p
+    low = name.lower()
+    for ext in _HASH_EXT_CANDIDATES:
+        if low.endswith(ext):
+            continue
+        for kind in kinds:
+            try:
+                p = folder_paths.get_full_path(kind, name + ext)
+            except Exception:
+                p = None
+            if p:
+                return p
+    rel = _filename_index_lookup(name, kinds)
+    if rel:
+        for kind in kinds:
+            try:
+                p = folder_paths.get_full_path(kind, rel)
+            except Exception:
+                p = None
+            if p:
+                return p
     return None
 
 
@@ -583,9 +677,23 @@ def _hash_cache_file(path):
     return os.path.join(_MODEL_HASH_DIR, key + ".sha256")
 
 
+def _hash_sidecars(path):
+    """模型文件旁的 sha256 侧车候选：<文件>.sha256（本插件旧版写法）与
+    <去扩展名>.sha256（LoraManager / WebUI 预览器写法，如 Turbo-ANIMA-v4.sha256）。"""
+    out = [path + ".sha256"]
+    stem = path
+    for ext in _HASH_EXT_CANDIDATES:
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    if stem != path:
+        out.append(stem + ".sha256")
+    return out
+
+
 def _read_hash_cache(path, cache):
-    """读侧车：先新位置，再旧版 <模型>.sha256；都没有/内容非法返回 None。"""
-    for f in (cache, path + ".sha256"):
+    """读侧车：先新位置，再模型旁「带扩展名 / 去扩展名」两种 .sha256；都没有/内容非法返回 None。"""
+    for f in (cache, *_hash_sidecars(path)):
         try:
             with open(f, "r", encoding="utf-8", errors="ignore") as fh:
                 token = fh.read().strip().split()
@@ -674,7 +782,7 @@ def _parse_lora_override(text, with_hash=True):
                 name = token  # 末尾不是数字（如路径含冒号）→ 整串当名称
         if not name:
             continue
-        base = os.path.splitext(os.path.basename(name))[0]
+        base = lora_basename(name)
         hash10 = None
         if with_hash:
             path = _find_model_path(name, ("loras",))
@@ -735,7 +843,7 @@ def _extract_info(prompt, unique_id, width, height, with_hash=True, sampler_over
             if path:
                 info["model_hash"] = _sha256_10(path)
     for ln, sm, sc in loras:
-        base = os.path.splitext(os.path.basename(ln))[0]
+        base = lora_basename(ln)
         weight = sm if isinstance(sm, (int, float)) else (sc if isinstance(sc, (int, float)) else 1.0)
         hash10 = None
         if with_hash:
@@ -743,6 +851,21 @@ def _extract_info(prompt, unique_id, width, height, with_hash=True, sampler_over
             if path:
                 hash10 = _sha256_10(path)
         info["loras"].append((base, weight, hash10))
+    # 提示词里的 <lora:名:权重> 兜底：LoraManager「LoRA 文本加载器」把 LoRA 写在 text 标签里
+    # （扫描器不解析该输入，条目进不了 info["loras"] 就没有 Lora hashes 字段）。只补扫描器漏掉的：
+    # 按去扩展名文件名小写去重，已有条目的权重与顺序原样不动。
+    known = {lora_basename(base).lower() for base, _w, _h in info["loras"]}
+    for m in _LORA_INLINE_RE.finditer(info.get("positive") or ""):
+        base = lora_basename(m.group(1))
+        if not base or base.lower() in known:
+            continue
+        known.add(base.lower())
+        hash10 = None
+        if with_hash:
+            path = _find_model_path(m.group(1), ("loras",))
+            if path:
+                hash10 = _sha256_10(path)
+        info["loras"].append((base, _lora_tag_weight(m.group(2)), hash10))
     return info
 
 
