@@ -34,6 +34,9 @@ const NODE_NAME = "TextWildcardProcessor";
 const PANEL_H = 204; // 默认面板高度（px）：取值方式说明一行 + 输出预览 + 两行按钮
 const PANEL_MIN = 132; // 面板最小高度（状态区可压扁，底部两行按钮 + 标签栏不被裁）
 const PANEL_MAX = 600; // 面板最大高度
+// 旧画布 DOM widget 默认上下 margin 共 20px：行高若不补回，实际内容只有 p.h - 20，
+// 默认/最小高度下最低一排操作按钮会被裁。Nodes 2.0 的 grid 行不吃这层 margin。
+const OLD_CANVAS_MARGIN = 20;
 const COUNT_DEBOUNCE = 500; // 统计请求去抖（ms）
 // 大词库目录（上千文件）build_index 首次扫描 + 组合数计算要 1 秒以上，冷启动更久；
 // 600ms 会频繁超时 → 统计失败把「本批」卡在旧值。放宽到 12 秒，配合超时下限显示。
@@ -1753,15 +1756,19 @@ function attachPanelInner(node) {
   const widget = node.addDOMWidget("0daye_wcpanel", "wcpanel", p.root, {
     serialize: false,
     hideOnZoom: false,
-    getMinHeight: () => PANEL_MIN,
+    getMinHeight: () => PANEL_MIN + (isVueNodes() ? 0 : OLD_CANVAS_MARGIN),
   });
-  // 双引擎高度策略见文件头，与 history_panel.js 完全一致
+  // 双引擎高度策略见文件头，与 history_panel.js 完全一致；
+  // 旧画布额外补 20px 默认 DOM margin，保证实际面板内容仍有完整 p.h 高度。
   let lastLayoutSize = null;
   Object.defineProperty(widget, "computeLayoutSize", {
     configurable: true,
     get() {
       if (!isVueNodes()) {
-        lastLayoutSize = () => ({ minHeight: p.h, maxHeight: p.h, minWidth: 1 });
+        lastLayoutSize = () => {
+          const rowH = p.h + OLD_CANVAS_MARGIN; // 每次测量现取，拖面板手柄时仍跟随 p.h
+          return { minHeight: rowH, maxHeight: rowH, minWidth: 1 };
+        };
       } else {
         lastLayoutSize = null;
       }
