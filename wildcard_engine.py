@@ -1475,7 +1475,7 @@ def effective_tokens(template, wildcard_dir="", wildcard_file=WHOLE_DIR):
     """模板 tokens；模板**留空**且已选词库目录时，隐式引用所选词库。
 
     理由：节点同时提供了「词库目录 / 词库文件」下拉，用户留空模板就是「只输出词库内容」的
-    自然写法；不这样处理时 全部(批量)/顺序/固定/逐行推进 全都无从取值（反而输出空串）。
+    自然写法；不这样处理时 全部(批量)/顺序/固定 全都无从取值（反而输出空串）。
     模板非空时行为完全不变（仍要求手写 __文件名__）。
     """
     tpl = template or ""
@@ -2845,6 +2845,8 @@ _MODE_MAP = {
     "顺序": "seq",
     "固定": "fixed",
     "全部(批量)": "all",
+    # 旧版本的「逐行推进」与「顺序」行为完全等价，该选项已合并进「顺序」；
+    # 保留别名只为「老工作流 / 直接调 API 送旧值」仍按顺序推进（行为不变）。
     "逐行推进": "seq",
 }
 
@@ -2966,7 +2968,7 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
              dispatch_cursor=-1, dry_run=False):
     """一次执行的全部计算（节点层只负责传参 + 组装输出）。
 
-    dry_run=True：预览用，只读游标、不推进、不落盘（顺序/逐行推进也只算不写）。
+    dry_run=True：预览用，只读游标、不推进、不落盘（顺序也只算不写）。
     """
     template = template or ""
     state_key = int(state_key if state_key is not None else -1)
@@ -2982,7 +2984,6 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     eff_store = _FrozenStore(store) if (dispatch_mode or dry_run) else store
     mode = _MODE_MAP.get(pick_mode, "random")
     scope_all = (sequence_scope == "整句模板")
-    one_step = (pick_mode == "逐行推进")
 
     tokens = effective_tokens(template, wildcard_dir, wildcard_file)
     ctx_count = _CountCtx(max_depth=max_depth)
@@ -3025,7 +3026,7 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     tpl_bucket = _template_bucket(template)
     texts, picked_all, missing_all, empty_all, truncated = [], [], set(), set(), False
     for task_i, ov in enumerate(tasks_overrides):
-        ctx = Ctx(mode=("seq" if one_step or mode == "seq" else mode),
+        ctx = Ctx(mode=mode,
                   seed=seed, store=eff_store, state_key=state_key,
                   scope_all=scope_all, line_index=line_index,
                   max_depth=max_depth, overrides=ov,
@@ -3042,11 +3043,9 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     if mode == "all" and ref_seq_key and not dispatch_mode:
         eff_store.bump_seq(ref_seq_key, len(texts))
 
-    # 逐行推进 / 顺序：游标在展开时已逐条推进，落盘后重启可续
+    # 顺序：游标在展开时已逐条推进，落盘后重启可续
     report_bits = []
     cursor_info = f"游标 {store.get_seq(ref_seq_key)}" if ref_seq_key else ""
-    if one_step:
-        report_bits.append("逐行推进")
     report_bits.append(f"模式 {pick_mode}")
     if line_total:
         report_bits.append(f"行数 {line_total}")
@@ -3206,8 +3205,10 @@ def _first_ref_key(tokens):
 
 
 def fingerprint(**kw):
-    """指纹：顺序/逐行推进/全部(批量) 与 LoRA 轮转随游标变化；其余随模板与词库文件变化。"""
+    """指纹：顺序（含旧版已合并的「逐行推进」）/全部(批量) 与 LoRA 轮转随游标变化；其余随模板与词库文件变化。"""
     pick_mode = kw.get("pick_mode", "随机")
+    if pick_mode == "逐行推进":
+        pick_mode = "顺序"   # 旧选项已合并：按「顺序」算指纹，老工作流指纹不会因改名而变
     state_key = int(kw.get("state_key", -1) or -1)
     if state_key < 0:
         state_key = 0
@@ -3228,7 +3229,7 @@ def fingerprint(**kw):
 
     store = get_store()
     seq_part = ""
-    if pick_mode in ("顺序", "逐行推进", "全部(批量)"):
+    if pick_mode in ("顺序", "全部(批量)"):
         seq_part = json.dumps(store.snapshot(state_key).get("seq", {}), sort_keys=True)
     if kw.get("lora_mode") == "目录轮转":
         seq_part += json.dumps(store.snapshot(state_key).get("lora_seq", {}), sort_keys=True)

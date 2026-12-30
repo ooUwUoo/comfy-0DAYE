@@ -53,13 +53,17 @@ export function buildStatusLines(f = {}) {
 export const CTRL_WIDGET = "control_after_generate";
 
 // 取值方式的全部可选值（顺序与 schema 一致；面板只按这里判定，避免各处硬编码）
-export const PICK_MODES = ["随机", "顺序", "固定", "全部(批量)", "逐行推进"];
+export const PICK_MODES = ["随机", "顺序", "固定", "全部(批量)"];
+
+// 已合并的旧选项：旧版「逐行推进」与「顺序」行为完全等价，现已合并进「顺序」。
+// 老工作流里存的值经 normalizeComboValue 归一到「顺序」（与后端 _MODE_MAP 的别名一致）。
+export const PICK_MODE_ALIASES = { "逐行推进": "顺序" };
 
 // 新建节点的默认取值方式。必须与 text_wildcard.py 里 pick_mode 的 default 一致。
 // 老工作流已保存的值照原样读，这里只负责「取不到值」时的回落，不会改写已存值。
 export const DEFAULT_PICK_MODE = "全部(批量)";
 
-// 取值方式的人话说明（面板常驻一行，不用悬停猜；顺序与逐行推进在后端等价）
+// 取值方式的人话说明（面板常驻一行，不用悬停猜）
 export function pickModeHint(pickMode, { lineIndex } = {}) {
   const p = normalizeComboValue(pickMode, PICK_MODES, DEFAULT_PICK_MODE);
   if (p === "随机") return "取值方式：随机 —— 每次按种子从词库随机抽 1 行（同种子同结果）";
@@ -67,8 +71,7 @@ export function pickModeHint(pickMode, { lineIndex } = {}) {
     const n = Math.max(1, Math.floor(Number(lineIndex) || 1));
     return `取值方式：固定 —— 永远取第 ${n} 行（在「高级与派发」页改「固定序号」）`;
   }
-  if (p === "顺序") return "取值方式：顺序 —— 每次取下一行并记住进度，重启接着来";
-  if (p === "逐行推进") return "取值方式：逐行推进 —— 与「顺序」等价，每次只出 1 条并推进 1 行";
+  if (p === "顺序") return "取值方式：顺序 —— 每次只出 1 条（取下一行），进度记住，重启接着来";
   if (p === "全部(批量)") return "取值方式：全部(批量) —— 一次出多条（按行/按组合，受「最大任务数」限制）";
   return "";
 }
@@ -84,6 +87,9 @@ export function normalizeComboValue(raw, options, fallback = "") {
   if (typeof raw === "number" && Number.isInteger(raw) && opts[raw] != null) return opts[raw];
   const str = raw == null ? "" : String(raw);
   if (opts.includes(str)) return str;
+  // 已合并选项的别名（只在目标值确实在 options 里时生效，不影响其它下拉）
+  const alias = PICK_MODE_ALIASES[canon(str)];
+  if (alias && opts.includes(alias)) return alias;
   const c = canon(str);
   const hit = opts.find((o) => canon(o) === c);
   if (hit) return hit;
@@ -110,84 +116,22 @@ export function appendWildcardRef(template, path, sep = ", ") {
   return t + `__${p}__` + sep;
 }
 
-// —— 下拉逐级下钻 ——
-// 两个下拉（添加通配符 / 选择 LoRA）都不再一次性铺全量清单，只给「当前层」：
-//   空占位 → ↑ 返回上级（不在根时）→ ▸ 子目录（点了进下一层，不写值）
-//   → <当前层>/（整个目录）（不在根时，点了按「整个目录」取值）→ 本层文件（点了按原语义取值）
-// 选项值仍是完整相对路径，引擎与老工作流完全不受影响。
-export const NAV_UP = "↑ 返回上级";
-export const NAV_DIR_PREFIX = "▸ ";
-
-function relNorm(s) {
-  return String(s == null ? "" : s).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-}
-
-// 上一级目录键（"a/b" → "a"，"a" → ""）
-export function parentDir(cwd) {
-  const c = relNorm(cwd);
-  const i = c.lastIndexOf("/");
-  return i <= 0 ? "" : c.slice(0, i);
-}
-
-// 当前层选项：只列 cwd 的直接子目录 + 本层文件；cwd 非空时再给「↑ 返回上级」与「（整个目录）」
-export function buildLevelOptions({ cwd = "", dirs = [], files = [], current = "",
-                                    wholeDir = "（整个目录）", upText = NAV_UP,
-                                    dirPrefix = NAV_DIR_PREFIX } = {}) {
-  const at = relNorm(cwd);
-  const prefix = at ? `${at}/` : "";
+// 「添加通配符」下拉的选项：空占位 + 每个目录一个 `<目录>/（整个目录）` 叶子 + 每个文件。
+// 目录叶子固定提供（等于「整个目录当词库」：随机取一行、批量时逐行）；
+// 目录名的树形分组由前端 combo 按 `/` 自动折叠，叶子才是可点选项。
+export function buildAddOptions({ dirs = [], files = [], wholeDir = "（整个目录）" } = {}) {
   const out = [""];
-  if (at) out.push(upText);
-  const seen = new Set();
-  for (const raw of Array.isArray(dirs) ? dirs : []) {
-    const d = relNorm(raw);
-    if (!d || d === at || !d.startsWith(prefix)) continue;
-    const rest = d.slice(prefix.length);
-    if (!rest || rest.includes("/")) continue;      // 只列下一层
-    const row = dirPrefix + d;
-    if (seen.has(row)) continue;
-    seen.add(row);
-    out.push(row);
+  const ds = Array.isArray(dirs) ? dirs : [];
+  const fs = Array.isArray(files) ? files : [];
+  for (const d of ds) {
+    const s = String(d == null ? "" : d).trim();
+    if (s) out.push(`${s}/${wholeDir}`);
   }
-  if (at) {
-    const leaf = `${at}/${wholeDir}`;
-    if (!seen.has(leaf)) {
-      seen.add(leaf);
-      out.push(leaf);
-    }
+  for (const f of fs) {
+    const s = String(f == null ? "" : f).trim();
+    if (s) out.push(s);
   }
-  for (const raw of Array.isArray(files) ? files : []) {
-    const f = relNorm(raw);
-    if (!f || f === at || !f.startsWith(prefix)) continue;
-    if (f.slice(prefix.length).includes("/")) continue;   // 只列本层文件
-    if (seen.has(f)) continue;
-    seen.add(f);
-    out.push(f);
-  }
-  // 当前值兜底：老工作流/手工改的值即使不在本层，也留在选项里（前端判「不可用」会拦住执行）
-  const cur = current == null ? "" : String(current);
-  if (cur && !out.includes(cur)) out.push(cur);
   return out;
-}
-
-// 下拉里点到的值是什么：{up:true}=返回上级；{dir:"a/b"}=进入该层；null=普通取值
-export function navTarget(value, { upText = NAV_UP, dirPrefix = NAV_DIR_PREFIX } = {}) {
-  const v = String(value == null ? "" : value);
-  if (!v) return null;
-  if (v === upText) return { up: true, dir: "" };
-  if (v.startsWith(dirPrefix)) return { up: false, dir: relNorm(v.slice(dirPrefix.length)) };
-  return null;
-}
-
-// 从文件全量清单反推所有父目录（逐级），供 LoRA 侧下钻使用
-export function loraDirsFromNames(names = []) {
-  const dirs = new Set();
-  for (const raw of Array.isArray(names) ? names : []) {
-    const s = relNorm(raw);
-    if (!s) continue;
-    const parts = s.split("/");
-    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
-  }
-  return Array.from(dirs).sort();
 }
 
 // 清单签名（长度 + 逐字符滚动哈希）：用于「没变化就不重建选项」的判定
@@ -263,9 +207,24 @@ export function appendCustomLora(text, name, sep = ", ") {
   return { text: next, added: true, reason: "", name: nm };
 }
 
-// —— LoRA 共用一个下拉（替代旧的「LoRA 目录 / LoRA 名称 / 添加到列表」三个控件）——
-// A 方案：不再一次性放全量文件，改为按当前层构建（见 buildLevelOptions）：
-// 目录集合从全量文件清单反推（loraDirsFromNames），下钻只是换 cwd，不需要新接口。
+// —— LoRA 共用一个树形下拉（替代旧的「LoRA 目录 / LoRA 名称 / 添加到列表」三个控件）——
+// 选项 = 空占位 + 每个目录一个 `<目录>/（整个目录）` 叶子 + 每个文件（原名原样）。
+// 目录集合从文件清单里反推（只看 `/` 之前的层级），不用后端再开接口。
+export function buildLoraPickOptions({ names = [], wholeDir = "（整个目录）" } = {}) {
+  const out = [""];
+  const dirs = new Set();
+  const files = [];
+  for (const raw of Array.isArray(names) ? names : []) {
+    const s = String(raw == null ? "" : raw).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!s) continue;
+    files.push(s);
+    const parts = s.split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+  }
+  for (const d of Array.from(dirs).sort()) out.push(`${d}/${wholeDir}`);
+  for (const f of files) out.push(f);
+  return out;
+}
 
 // 点选一项 → 该干什么（纯逻辑，前端只负责把结果写回控件）。
 // 返回 { kind, dir, file, notice }：
@@ -304,13 +263,12 @@ export function decideLoraPick({ loraMode, value, wholeDir = "（整个目录）
 }
 
 // 切到某个 LoRA 模式后，这个下拉「点目录 / 点文件」分别会发生什么（给状态行/提示用）
-// 逐级下钻后：「▸ 目录」一律是进入下一层（不写值），「（整个目录）」才是按目录取值。
 export function loraPickHint(loraMode) {
   const mode = normalizeComboValue(loraMode, LORA_MODES, "不使用");
-  if (mode === LORA_MODE_CUSTOM) return "自定义列表：点文件追加进列表，点「▸ 目录」进入下一层，「（整个目录）」只提示";
-  if (mode === "固定") return "固定：点文件写入 LoRA 名称，点「▸ 目录」进入下一层";
+  if (mode === LORA_MODE_CUSTOM) return "自定义列表：点文件追加进列表，点目录只提示";
+  if (mode === "固定") return "固定：点文件写入 LoRA 名称，点目录只提示";
   if (mode === "目录随机" || mode === "目录批量" || mode === "目录轮转") {
-    return `${mode}：点「（整个目录）」或文件写入目录，点「▸ 目录」进入下一层`;
+    return `${mode}：点目录写入 LoRA 目录，点文件取它所在目录`;
   }
   return "不使用：选择下拉暂不生效";
 }
