@@ -702,7 +702,7 @@ function flash(btn, text) {
   }, 1200);
 }
 
-// 忙碌态：批量排队期间把 8 个按钮全部禁用，避免重复排队/误清队列
+// 忙碌态：批量排队期间把 11 个按钮全部禁用，避免重复排队/误清队列
 function setBusy(node, on) {
   const st = node._odWc;
   if (!st) return;
@@ -1103,7 +1103,7 @@ function setWidgetTabHidden(node, w, hidden) {
   }
 }
 
-// 状态面板 + 8 个按钮只在第一页出现
+// 状态面板 + 11 个按钮只在第一页出现
 function setPanelTabHidden(node, p, hidden) {
   p.pageHidden = !!hidden;
   const w = p.widget;
@@ -1520,10 +1520,12 @@ function updateBatchUi(node) {
 }
 
 async function fetchBatchProgress(node, batchId, sent) {
-  const ids = (sent || []).slice(0, 400).join(",");
-  const q = `batch_id=${encodeURIComponent(batchId)}&node=${encodeURIComponent(node.id)}`
-    + (ids ? `&sent=${encodeURIComponent(ids)}` : "");
-  const r = await app.api.fetchApi(`/comfy_0DAYE/wildcard/batch/progress?${q}`);
+  // POST 传全量 sent：批次最多 1000 条，旧 GET 查询串截 400 会低估「已完成」数
+  const r = await app.api.fetchApi("/comfy_0DAYE/wildcard/batch/progress", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ batch_id: batchId, node: node.id, sent: sent || [] }),
+  });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return await r.json();
 }
@@ -1996,7 +1998,7 @@ const ADV_WIDGETS = [
   "lora_count_mode", "lora_count_min", "lora_count_max", "lora_weight_min",
   "lora_weight_max", "lora_weights", "lora_weight_jitter", "lora_trigger_sep",
   "lora_clip_weight", "lora_seed_offset", "dispatch_index",
-  "dispatch_mode", "auto_clean_stop", "auto_clean_error",
+  "dispatch_cursor", "dispatch_mode", "auto_clean_stop", "auto_clean_error",
 ];
 function applyAdvancedFallback(node) {
   for (const nm of ADV_WIDGETS) {

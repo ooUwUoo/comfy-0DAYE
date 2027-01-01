@@ -105,8 +105,11 @@ def _ascii_lower(s):
 def normalize_key(rel_path):
     """相对路径 → 词库键：去扩展名、反斜杠转正斜杠、空格转连字符、ASCII 小写。"""
     p = (rel_path or "").replace("\\", "/").strip().strip("/")
-    if p.lower().endswith(".txt"):
-        p = p[:-4]
+    lower = p.lower()
+    for ext in _WILDCARD_EXTS:
+        if lower.endswith(ext):
+            p = p[:-len(ext)]
+            break
     p = re.sub(r"\s+", "-", p)
     return _ascii_lower(p)
 
@@ -114,8 +117,11 @@ def normalize_key(rel_path):
 def _norm_query(key):
     """查询串归一：不把空格转连字符（先原样匹配，失败再退一步）。"""
     p = (key or "").replace("\\", "/").strip().strip("/")
-    if p.lower().endswith(".txt"):
-        p = p[:-4]
+    lower = p.lower()
+    for ext in _WILDCARD_EXTS:
+        if lower.endswith(ext):
+            p = p[:-len(ext)]
+            break
     return _ascii_lower(p)
 
 
@@ -523,7 +529,7 @@ def build_index(force=False):
             dir_key = label if rel_dir == "." else f"{label}/{rel_dir}"
             dirs[dir_key] = dirpath
             for fn in sorted(filenames):
-                if not fn.lower().endswith((".txt", ".wildcard")):
+                if not fn.lower().endswith(_WILDCARD_EXTS):
                     continue
                 rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
                 item = {"dir": dir_key, "rel": rel, "name": fn,
@@ -1552,7 +1558,9 @@ def _lora_candidates(dir_name):
 # 支持的同类文件（优先级从高到低）：
 #   <名>.trigger.txt  >  <名>.metadata.json / <名>.civitai.info / <名>.json  >  <名>.txt
 # 结构化字段：civitai.trainedWords、顶层 trainedWords、activation text / activationText /
-# activation_text、tags（字符串数组）、description 里明确标注的触发词段落（最后兜底）。
+# activation_text、description 里明确标注的触发词段落（最后兜底）。
+# ⚠ tags / civitai.model.tags 一律不当触发词（Civitai tags 是 tool/moss/style 之类的
+# 模型属性标签，塞进提示词只会污染）——这是红线，别加回兜底。
 _LORA_META_EXTS = (".metadata.json", ".civitai.info", ".json")
 _META_CACHE = {}
 _META_CACHE_CAP = 512
@@ -1713,18 +1721,31 @@ def _as_words(v):
 
 
 def _meta_field(obj, key):
-    """在 JSON 里按字段名找值（大小写/下划线/空格/连字符归一，深度 3 以内）。"""
+    """在 JSON 里按字段名找值（大小写/下划线/空格/连字符归一，深度 3 以内）。
+
+    dict 与 list 都会下钻：Civitai API 原始结构把 trainedWords 放在
+    modelVersions[]（列表里的 dict）里，只走 dict 会漏掉。
+    """
     want = re.sub(r"[\s_\-]+", "", str(key)).lower()
     hit = []
 
     def walk(o, depth):
-        if hit or depth > 3 or not isinstance(o, dict):
+        if hit or depth > 3:
+            return
+        if isinstance(o, list):
+            for v in o:
+                if hit:
+                    return
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+            return
+        if not isinstance(o, dict):
             return
         for k, v in o.items():
             if re.sub(r"[\s_\-]+", "", str(k)).lower() == want:
                 hit.append(v)
                 return
-            if isinstance(v, dict):
+            if isinstance(v, (dict, list)):
                 walk(v, depth + 1)
 
     walk(obj, 0)
@@ -1880,10 +1901,17 @@ _resolve_cache = {}
 _lora_index_cache = {}
 
 
-def _lora_index():
-    """LoRA 清单的三种索引（归一全名 / 去扩展名 / 只留文件名），按清单长度与首尾项缓存。"""
-    names = lora_names()
-    key = (len(names), names[0] if names else "", names[-1] if names else "")
+def _lora_list_key(names):
+    """整份清单的内容指纹：中间项增删/改名也会失效，不只看数量与首尾。"""
+    raw = "\0".join(str(n) for n in names).encode("utf-8", "surrogatepass")
+    return len(names), hashlib.sha1(raw).hexdigest()
+
+
+def _lora_index(names=None):
+    """LoRA 清单的三种索引（归一全名 / 去扩展名 / 只留文件名），按完整清单内容缓存。"""
+    global _lora_index_cache
+    names = lora_names() if names is None else list(names)
+    key = _lora_list_key(names)
     if _lora_index_cache.get("key") == key:
         return _lora_index_cache
     by_key, by_stem, by_base = {}, {}, {}
@@ -1891,8 +1919,10 @@ def _lora_index():
         by_key.setdefault(_normalize_lora_key(n), n)
         by_stem.setdefault(_lora_stem(n), []).append(n)
         by_base.setdefault(_lora_base(n), []).append(n)
-    _lora_index_cache.update({"key": key, "by_key": by_key,
-                              "by_stem": by_stem, "by_base": by_base})
+    # 整体原子替换（单次赋值）：并发下别的线程要么看到旧索引要么看到新索引，
+    # 不会读到「key 是新的、by_key 还是旧的」的混合状态
+    _lora_index_cache = {"key": key, "by_key": by_key,
+                         "by_stem": by_stem, "by_base": by_base}
     return _lora_index_cache
 
 
@@ -1910,13 +1940,13 @@ def resolve_lora_name(name):
         return raw
     if raw in names:
         return raw
-    ck = (len(names), names[0] if names else "", raw)
+    idx = _lora_index(names)
+    ck = (idx["key"], raw)
     hit = _resolve_cache.get(ck)
     if hit is not None:
         return hit
     key = _normalize_lora_key(raw)
     out = raw
-    idx = _lora_index()
     by_key = idx["by_key"]
     if key in by_key:
         out = by_key[key]
@@ -2998,6 +3028,7 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     # ---- 任务计划：每条任务 = 一份结构点覆盖表
     tasks_overrides = [{}]
     plan_note = ""
+    start = 0   # 按行批次的起始游标（派发推进时要用，先初始化避免未定义）
     if mode == "all":
         if batch_source == "按组合":
             cards = collect_point_cards(tokens)
@@ -3012,9 +3043,10 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
             if ref_point is not None and ref_lines > 0:
                 n = max(1, min(ref_lines, max_tasks))
                 # 从当前游标处开始逐行取，跑完再把游标推进 N；
-                # 派发模式优先用前端固化的起始游标（批次内其它执行推进游标也不会错位）
+                # 派发模式优先用前端固化的起始游标（批次内其它执行推进游标也不会错位）。
+                # 注意 0 是合法固化值（新节点最常见），不能用 `or -1` 判空（会把 0 当未设置）
                 start = eff_store.get_seq(ref_seq_key) if ref_seq_key else 0
-                if dispatch_mode and int(dispatch_cursor or -1) >= 0:
+                if dispatch_mode and dispatch_cursor is not None and int(dispatch_cursor) >= 0:
                     start = int(dispatch_cursor)
                 tasks_overrides = [{ref_point: (start + i) % ref_lines} for i in range(n)]
                 plan_note = f"按行 {n}/{ref_lines}（起 {start % ref_lines + 1}）"
@@ -3043,6 +3075,29 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     if mode == "all" and ref_seq_key and not dispatch_mode:
         eff_store.bump_seq(ref_seq_key, len(texts))
 
+    # ---- 派发模式：只输出指定序号的这一条（在报告组装前完成，游标行才能反映推进后的值）
+    batch_n = len(texts)
+    dispatch_bits = []
+    if dispatch_mode and texts:
+        sel = int(dispatch_index if dispatch_index is not None else -1)
+        # 越界（排队期间改小了最大任务数等）时夹到有效范围并说明，避免静默输出第 1 条
+        if sel >= len(texts):
+            dispatch_bits.append(f"派发序号 {sel} 越界（本批 {len(texts)} 条），已改用最后一条")
+            sel = len(texts) - 1
+        if sel < 0:
+            sel = 0
+        texts = [texts[sel]]
+        picked_all = [picked_all[sel]]
+        dispatch_bits.append(f"派发 #{sel + 1}")
+        # 每条派发任务完成后把主词库游标推进到「固化起点 + 本条序号 + 1」（只前进不后退）：
+        # 停止/暂停/放弃时游标天然停在最后完成的那条，下次排队从断点继续；
+        # 两批交叠或旧批恢复重放也不会把游标卷回去。按组合枚举不走游标，不推进。
+        if (not dry_run and mode == "all" and batch_source != "按组合"
+                and ref_seq_key and ref_lines > 0):
+            target = start + sel + 1
+            if target > store.get_seq(ref_seq_key):
+                store.set_seq(ref_seq_key, target)
+
     # 顺序：游标在展开时已逐条推进，落盘后重启可续
     report_bits = []
     cursor_info = f"游标 {store.get_seq(ref_seq_key)}" if ref_seq_key else ""
@@ -3052,7 +3107,7 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     report_bits.append(f"结构组合数 {format_count(combo)}（未去重）")
     if plan_note:
         report_bits.append(plan_note)
-    report_bits.append(f"本批 {len(texts)}")
+    report_bits.append(f"本批 {batch_n}")
     if cursor_info:
         report_bits.append(cursor_info)
     if missing_all:
@@ -3070,19 +3125,7 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
         report_bits.append("存在循环/超深引用，已按原文保留")
     if ctx_count.unknown:
         report_bits.append("组合数含循环引用，无法精确统计")
-
-    # ---- 派发模式：只输出指定序号的这一条
-    if dispatch_mode and texts:
-        sel = int(dispatch_index if dispatch_index is not None else -1)
-        # 越界（排队期间改小了最大任务数等）时夹到有效范围并说明，避免静默输出第 1 条
-        if sel >= len(texts):
-            report_bits.append(f"派发序号 {sel} 越界（本批 {len(texts)} 条），已改用最后一条")
-            sel = len(texts) - 1
-        if sel < 0:
-            sel = 0
-        texts = [texts[sel]]
-        picked_all = [picked_all[sel]]
-        report_bits.append(f"派发 #{sel + 1}")
+    report_bits.extend(dispatch_bits)
 
     # ---- LoRA（逐条独立重抽；标签之间单个空格，最终统一收到提示词末尾）
     lora_plans = []
@@ -3117,28 +3160,40 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
     trig_notes = set()
     final_texts = []
     for i, txt in enumerate(texts):
-        words = []
+        # 每个 LoRA 一组触发词（动态端口词单独一组）：「每 LoRA 一行」按组换行，
+        # 组内仍用分隔符连接；跨组全局去重保序（先出现的 LoRA 优先保留重复词）
+        groups = []
         if trig_enabled:
             for nm, _w in lora_plans[i]:
                 got = lora_trigger_words(nm)
                 if got.get("note"):
                     trig_notes.add(str(got["note"]))
+                g = []
                 for w in got["words"]:
-                    words.extend(t.strip() for t in re.split(r"[,，\n]+", w) if t.strip())
-        words.extend(port_words)
-        seen, uniq = set(), []
-        for w in words:
-            if w and w not in seen:
-                seen.add(w)
-                uniq.append(w)
+                    g.extend(t.strip() for t in re.split(r"[,，\n]+", w) if t.strip())
+                if g:
+                    groups.append(g)
+        if port_words:
+            groups.append(list(port_words))
+        seen, uniq, uniq_groups = set(), [], []
+        for g in groups:
+            ug = []
+            for w in g:
+                if w and w not in seen:
+                    seen.add(w)
+                    uniq.append(w)
+                    ug.append(w)
+            if ug:
+                uniq_groups.append(ug)
         # 触发词固定拼在段首（不再提供段首/段尾开关）
         body = txt
         if uniq:
             if lora_trigger_layout == "每 LoRA 一行":
-                trig_str = "\n".join(uniq)
+                trig_str = "\n".join(lora_trigger_sep.join(g) for g in uniq_groups)
+                body = _seam_join(trig_str, body, "\n")
             else:
                 trig_str = lora_trigger_sep.join(uniq)
-            body = _seam_join(trig_str, body, lora_trigger_sep)
+                body = _seam_join(trig_str, body, lora_trigger_sep)
         # 标签一律集中在提示词末尾（正文里已经写好的 <lora:…> 也一并摘出来收到末尾），
         # 标签之间、标签与正文之间都只留一个空格，避免出现双空格
         body, inline_tags = split_lora_tags(body)
@@ -3179,8 +3234,11 @@ def run_node(template="", wildcard_dir="", wildcard_file=WHOLE_DIR,
         "picked": picked_str[0] if picked_str else "",
         "lora": lora_syntax_list[0] if lora_syntax_list else "",
     }
-    store.set_last(str(state_key), st_last)
-    store.save()
+    # dry_run（面板输出预览）绝不写 last / 落盘：last 是「保存图像元数据」的兜底来源，
+    # 预览文本不含 LoRA 标签/触发词，写进去会污染元数据；预览也不该造成磁盘写入。
+    if not dry_run:
+        store.set_last(str(state_key), st_last)
+        store.save()
 
     return {
         "text": final_texts[0] if final_texts else "",
@@ -3242,6 +3300,18 @@ def fingerprint(**kw):
         str(kw.get("lora_dir", "")), str(kw.get("lora_name", "")),
         str(kw.get("lora_custom", "")),
         str(kw.get("lora_count", 1)), str(kw.get("lora_weight", 1.0)),
+        # 影响输出的 LoRA/派发参数必须全部入指纹：漏一个，改它就会被执行缓存
+        # 判成「没变化」而复用旧结果（曾漏权重范围/触发词开关等 12 项）
+        str(kw.get("lora_count_mode", "固定")), str(kw.get("lora_count_min", 1)),
+        str(kw.get("lora_count_max", 1)),
+        str(kw.get("lora_weight_mode", "固定")), str(kw.get("lora_weight_min", 0.6)),
+        str(kw.get("lora_weight_max", 1.0)), str(kw.get("lora_weights", "")),
+        str(kw.get("lora_weight_jitter", 0.0)), str(kw.get("lora_clip_weight", -1.0)),
+        str(kw.get("lora_trigger_switch", True)),
+        str(kw.get("lora_trigger_layout", "整段一行")),
+        str(kw.get("lora_trigger_sep", ", ")), str(kw.get("lora_seed_offset", 0)),
+        str(kw.get("dispatch_mode", False)), str(kw.get("dispatch_cursor", -1)),
+        str(kw.get("trigger_text") or ""),
         str(kw.get("dispatch_index", -1)), seq_part, file_fingerprint(paths),
     ])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -1085,16 +1085,29 @@ async def _wc_batch_abandon_route(request):
 
 
 @PromptServer.instance.routes.get("/comfy_0DAYE/wildcard/batch/progress")
+@PromptServer.instance.routes.post("/comfy_0DAYE/wildcard/batch/progress")
 async def _wc_batch_progress_route(request):
     try:
         queue = PromptServer.instance.prompt_queue
     except Exception:
         queue = None
-    batch_id = str(request.query.get("batch_id", "") or "")
-    sent_raw = str(request.query.get("sent", "") or "")
-    sent = [x for x in sent_raw.split(",") if x][:400] if sent_raw else []
+    if request.method == "POST":
+        # POST：body 传全量 sent（批次最多 1000 条；GET 查询串会截断，done 被低估）
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        data = data or {}
+        batch_id = str(data.get("batch_id", "") or "")
+        sent = [str(x) for x in (data.get("sent") or []) if x]
+        node = data.get("node", None)
+    else:
+        batch_id = str(request.query.get("batch_id", "") or "")
+        sent_raw = str(request.query.get("sent", "") or "")
+        sent = [x for x in sent_raw.split(",") if x][:400] if sent_raw else []
+        node = request.query.get("node", None)
     try:
-        res = _wc.batch_progress(queue, batch_id, sent, request.query.get("node", None))
+        res = await asyncio.to_thread(_wc.batch_progress, queue, batch_id, sent, node)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
     return web.json_response(res)

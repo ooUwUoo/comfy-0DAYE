@@ -165,9 +165,10 @@ class TextWildcardProcessor(io.ComfyNode):
                         "LoRA 怎么挂。不使用=不挂；固定=只用「LoRA 名称」；"
                         "目录随机=每条任务从目录里随机抽；目录批量=整批共用同一组；"
                         "目录轮转=每执行一次换一组（进度持久化，重启接着轮）；"
-                        "自定义列表=只挂「自定义 LoRA 列表」里写的那几个（目录与名称都不生效）。\n"
+                        "自定义列表=从「自定义 LoRA 列表」里取：固定数量按加入顺序取前 N 个，"
+                        "范围随机在列表里随机取 N 个（N 由「LoRA 数量 / 最少最多个数」决定）。\n"
                         "注意：固定模式下目录与数量都不生效；自定义列表模式下「LoRA 目录」「LoRA 名称」"
-                        "也不生效，改用「添加到列表」下拉 + 「自定义 LoRA 列表」文本框；"
+                        "也不生效，改用「选择 LoRA」下拉 + 「自定义 LoRA 列表」文本框；"
                         "目录里 LoRA 不够时会按实际数量挂。"
                     ),
                 ),
@@ -204,7 +205,7 @@ class TextWildcardProcessor(io.ComfyNode):
                         "由「选择 LoRA」树形下拉在目录随机 / 目录批量 / 目录轮转 模式下点目录写入，"
                         "所以本控件在 LoRA 页已隐藏（值照常生效）。\n"
                         "注意：只限制随机 / 批量 / 轮转的候选范围，固定模式与自定义列表模式都不看它；"
-                        "换目录会刷新「LoRA 名称」清单，但不会清掉已经选好的名字。"
+                        "「LoRA 名称」的选项是全量清单（不按目录过滤），换目录不影响已选名字。"
                     ),
                 ),
                 io.Combo.Input(
@@ -215,7 +216,7 @@ class TextWildcardProcessor(io.ComfyNode):
                         "固定模式要挂的 LoRA（留空=不挂）。\n"
                         "由「选择 LoRA」树形下拉在固定模式点文件写入，所以本控件在 LoRA 页已隐藏（值照常生效）。\n"
                         "注意：只在 LoRA 模式=固定 时生效（自定义列表模式改用下面的列表，不看这里）；"
-                        "清单来自当前「LoRA 目录」，换目录后已选名字如果不在新清单里，执行时按原名去找。"
+                        "选项是全量 LoRA 清单，执行时按真实条目解析（省略扩展名、只写文件名也能找到）。"
                     ),
                 ),
                 io.Combo.Input(
@@ -289,7 +290,9 @@ class TextWildcardProcessor(io.ComfyNode):
                     options=["整段一行", "每 LoRA 一行"],
                     default="整段一行",
                     tooltip=(
-                        "触发词排版：整段一行（逗号分隔）或每个 LoRA 一行。\n"
+                        "触发词排版：整段一行=所有触发词用分隔符连成一段；"
+                        "每 LoRA 一行=每个 LoRA 的触发词占一行（同一 LoRA 的多个词仍用分隔符连接，"
+                        "LoRA 之间换行，触发词区与正文之间也换行；动态端口的词单独一行）。\n"
                         "注意：多行排版会改变提示词的换行结构，对换行敏感的工作流要留意。"
                     ),
                 ),
@@ -298,7 +301,8 @@ class TextWildcardProcessor(io.ComfyNode):
                     default=", ",
                     advanced=True,
                     tooltip=(
-                        "触发词与正文之间的分隔符（默认「, 」），也用于多个触发词之间的连接。\n"
+                        "多个触发词之间的连接符（默认「, 」）；整段一行排版时也用作触发词与正文之间的分隔符"
+                        "（每 LoRA 一行排版时正文固定换行分隔）。\n"
                         "注意：不参与 <lora:…> 标签的拼接——标签之间、标签与正文之间固定用单个空格。"
                     ),
                 ),
@@ -357,9 +361,11 @@ class TextWildcardProcessor(io.ComfyNode):
                     max=10000000,
                     advanced=True,
                     tooltip=(
-                        "本批开始时的游标位置（前端排队时写入并固定）：整批执行期间即使游标被别处推进，"
-                        "这一批也不会错位。\n"
-                        "注意：手工改它会让整批从指定位置开始取行。"
+                        "本批开始时的游标位置（前端排队时写入并固定，0 是合法值）：整批执行期间即使游标"
+                        "被别处推进，这一批也不会错位。每条派发任务完成后，主游标会推进到"
+                        "「起始位置 + 派发序号 + 1」（只前进不后退），停止/暂停时停在最后完成的那条，"
+                        "下次排队自动从断点继续。\n"
+                        "注意：手工改它会让整批从指定位置开始取行；-1=不固定（按当前游标）。"
                     ),
                 ),
                 io.Boolean.Input(
@@ -425,7 +431,7 @@ class TextWildcardProcessor(io.ComfyNode):
                         "anime/a.safetensors:0.8\n"
                         "anime/sub/b.safetensors\n"
                         "x.safetensors:1\n"
-                        "名字与「添加到列表」下拉同源：是相对 models/loras 的路径，带子目录、保留原扩展名"
+                        "名字与「选择 LoRA」下拉同源：是相对 models/loras 的路径，带子目录、保留原扩展名"
                         "（如 anime/a.safetensors），执行时按这个相对路径去找 LoRA（省略扩展名、只写文件名也能查到）；"
                         "输出的 <lora:…> 标签只写文件名（去子目录、去扩展名），并统一收在提示词末尾。\n"
                         "注意：只在 LoRA 模式=自定义列表 时生效；写了 :权重 就以它为准，"
@@ -461,8 +467,9 @@ class TextWildcardProcessor(io.ComfyNode):
 
     @classmethod
     def validate_inputs(cls, add_wildcard=None):
-        """接管 add_wildcard 校验：它的选项是前端按 /wildcard/tree 动态填的目录树，
-        schema 里只有空串占位，内核按静态 options 做 "Value not in list" 校验会误伤。
+        """接管输入校验：add_wildcard / lora_pick 的选项是前端按 /wildcard/tree 与
+        /wildcard/lora_names 动态填的目录树，lora_dir / lora_name 的选项也会随清单刷新，
+        schema 里只有占位/静态快照，内核按静态 options 做 "Value not in list" 校验会误伤。
         """
         return True
 
