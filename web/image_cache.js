@@ -148,6 +148,10 @@ div.dom-widget:has(> .od-icp){grid-column:1 / -1;min-width:0;}
     .od-icp-badge{position:absolute;right:4px;bottom:4px;padding:0 5px;border-radius:3px;
       background:rgba(12,12,16,.72);color:#cfcfd6;font-size:11px;line-height:16px;display:none;
       pointer-events:none;}
+    /* 左下角像素尺寸角标：原图宽高（后端条目 w/h），与右下角序号角标同款样式 */
+    .od-icp-dim{position:absolute;left:4px;bottom:4px;padding:0 5px;border-radius:3px;
+      background:rgba(12,12,16,.72);color:#cfcfd6;font-size:11px;line-height:16px;display:none;
+      pointer-events:none;}
     /* 一键保存（两个节点都有）：大图右上角浮动按钮 + 整合节点的自动保存角标 */
     .od-icp-save{position:absolute;right:4px;top:4px;display:none;z-index:4;
       border:1px solid #4a4a55;background:rgba(30,30,36,.9);color:#cfcfd6;border-radius:3px;
@@ -233,6 +237,9 @@ function makeDom() {
   const big = document.createElement("img");
   const badge = document.createElement("div");
   badge.className = "od-icp-badge";
+  // 左下角：原图像素尺寸（w×h）
+  const dim = document.createElement("div");
+  dim.className = "od-icp-dim";
   const empty = document.createElement("div");
   empty.className = "od-icp-empty";
   empty.textContent = "执行后显示图像";
@@ -247,7 +254,7 @@ function makeDom() {
   autoChip.className = "od-icp-auto";
   autoChip.textContent = "自动保存：开";
   autoChip.title = "save_to_disk 已打开：每次执行都会按保存设置写入 output";
-  stage.append(big, badge, empty, saveBtn, autoChip);
+  stage.append(big, badge, dim, empty, saveBtn, autoChip);
   // 大图恒用 _p（预览图），从不读 _f：保存成功后清理 _f 不影响大图显示。
   // 仅当 _p 文件缺失（极端情况）才降级到 _t，避免出现空白。
   big.addEventListener("error", () => {
@@ -292,7 +299,7 @@ function makeDom() {
 
   root.append(stage, thumbs, pager);
   return {
-    root, stage, big, badge, empty, thumbs, pager, saveBtn, autoChip,
+    root, stage, big, badge, dim, empty, thumbs, pager, saveBtn, autoChip,
     btnNewest, btnPrevPage, btnNextPage, btnOldest, btnPrevImg, btnNextImg, btnClear,
     btnCleanup, btnBroken, pageLabel,
   };
@@ -323,6 +330,7 @@ function renderBig(p) {
   p.empty.style.display = has ? "none" : "flex";
   p.big.style.display = has ? "block" : "none";
   p.badge.style.display = has ? "block" : "none";
+  if (p.dim) p.dim.style.display = "none"; // 有图且尺寸有效时在下方分支重新点亮
   if (!has) {
     p.big.dataset.gid = "";
     p.big.removeAttribute("src");
@@ -366,6 +374,14 @@ function renderBig(p) {
     p.badge.textContent = (full ? `${idx + 1}/${total} · 已满` : `${idx + 1}/${total}`)
       + (savedTxt ? " · " + savedTxt : "");
     p.stage.title = full ? `已达本节点上限 ${cap} 张，可在高级参数 history_max 调大` : "";
+    // 左下角像素尺寸：恒用后端记录的原图宽高（预览图是 1024 缩放版，不能读 img 实际尺寸）
+    if (p.dim) {
+      const w = Number(it.w), h = Number(it.h);
+      if (w > 0 && h > 0) {
+        p.dim.textContent = `${w}×${h}`;
+        p.dim.style.display = "block";
+      }
+    }
     updateSaveButton(p, it);
   }
 }
@@ -460,6 +476,8 @@ function render(p) {
   if (empty && empty !== p.empty) p.empty = empty;
   const badge = p.stage.querySelector(".od-icp-badge");
   if (badge && badge !== p.badge) p.badge = badge;
+  const dim = p.stage.querySelector(".od-icp-dim");
+  if (dim && dim !== p.dim) p.dim = dim;
   const saveBtn = p.stage.querySelector(".od-icp-save");
   if (saveBtn && saveBtn !== p.saveBtn) p.saveBtn = saveBtn;
   const autoChip = p.stage.querySelector(".od-icp-auto");

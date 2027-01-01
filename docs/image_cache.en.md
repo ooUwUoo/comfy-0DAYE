@@ -27,7 +27,7 @@ The node is registered as an output node: **it runs and records even when its ou
 ┌───────────────────────┐
 │               [Save this]│  ← floating button, top-right of the main preview
 │     main preview      │  ← resizes with the node (min ~160px)
-│                3/100 │  ← corner badge: index / total; shows "· full" when the cap is reached
+│ 1024×1536      3/100 │  ← bottom-left: original pixel size; bottom-right badge: index / total, "· full" at cap
 ├───────────────────────┤
 │ □ □ □ □ □ □ □ □       │  ← thumbnail strip: newest left, oldest right, current highlighted
 ├───────────────────────┤
@@ -38,6 +38,7 @@ The node is registered as an output node: **it runs and records even when its ou
 - **Adaptive thumbnail strip**: thumbnails per page = strip width ÷ thumbnail width (56px + gap). Resizing the node recalculates it live and the page count follows.
 - **Newest first**: after every run the view returns to the newest (page 1, image 1). A batch is fully archived, with the first image of the batch shown by default.
 - **Click a thumbnail** to show that image in the main area; the badge updates accordingly.
+- **Pixel-size chip**: the bottom-left of the main preview always shows the current image's **original resolution** (width×height, from the cache record — not the 1024px preview's size); hidden when empty or the entry is broken.
 
 ## Control bar
 
