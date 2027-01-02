@@ -52,7 +52,7 @@
 
 - **采样器识别**：inputs 同时有 `positive` / `negative` 之一 + `cfg` + `seed` / `noise_seed`（覆盖 KSampler / Advanced / SamplerCustom 及封包装）；从本节点向上 BFS，取最近一个。
 - **参数**（`seed` / `steps` / `cfg` / `sampler_name` / `scheduler` / `denoise`）：同名输入是链接就跟进（Seed 节点、KSamplerSelect），另沿 `sampler` / `scheduler` / `sigmas` / `guider` 结构链接跟进（BasicScheduler 等），深度 ≤ 5，跟进目标兜底读 value 控件。
-- **文本**：编码节点的 `text` 类控件直读；`conditioning` / `positive` / `negative` 结构链接可再深入一层（FluxGuidance 链）。`text` / `prompt` 载体链接只通往 Text Cache——优先读其运行时历史最新一条（同遍最终输出，含触发词前缀），历史为空再退回静态 `override_text`；LLM 节点不深挖（会读到错误控件而留空——请用 `positive_node_id` 填 ID 或 `positive_text` 接线）。ConditioningZeroOut 判空。
+- **文本**：编码节点的 `text` 类控件直读；`conditioning` / `positive` / `negative` 结构链接可再深入一层（FluxGuidance 链）。`text` / `prompt` 载体链接只通往 Text Cache——优先读其运行时最近一次实际输出（同遍最终输出，含触发词前缀），为空再退回静态 `override_text`；LLM 节点不深挖（会读到错误控件而留空——请用 `positive_node_id` 填 ID 或 `positive_text` 接线）。ConditioningZeroOut 判空。
 - **模型 / LoRA**：沿采样器 `model` 链接线性走链（近→远 = 应用倒序，反转后 = 应用顺序）；认 `ckpt_name` / `unet_name` / `lora_name` 控件。哈希 = sha256 前 10 位（AutoV2）。**定位文件的顺序**：① 按控件值原样精确查 → ② 逐个补模型扩展名（`.safetensors/.sft/.ckpt/.pt/.pth/.bin/.gguf/.pt2/.pkl`）重试 → ③ 用 `folder_paths.get_filename_list` 的清单按「去扩展名文件名」索引匹配（忽略大小写与斜杠方向，允许省略所属子目录）。②③ 是为了兼容 LoraManager 那种**不带 `.safetensors`、只写文件名**的控件值与 `<lora:名:权重>` 标签（本机 ComfyUI 的 `get_full_path` 只做 `isfile` 精确匹配、不会自己补扩展名）。**哈希取值顺序**：`user/0DAYE/model_hashes` 侧车 → 模型旁 `<文件>.sha256` → 模型旁 `<去扩展名>.sha256`（LoraManager / WebUI 预览器写法，如 `Turbo-ANIMA-v4.sha256`）→ 都没有才整文件算一次并写侧车。
 
 ## 脱敏（`sanitize`）
@@ -94,7 +94,7 @@
 
 ## 已知边界
 
-- LLM 等运行时生成文本静态追溯不到 → `positive_node_id` 填节点 ID，或 `positive_text` / `negative_text` 手动接线。**文本缓存节点例外**：自动读其运行时历史最新一条（文本缓存在采样链上游、必先于本节点执行，同一遍运行即可读到本轮最终文本，含 `prefix` / `trigger_text` 触发词前缀，无需跑两遍）；该节点本遍未执行时才退回静态 `override_text`
+- LLM 等运行时生成文本静态追溯不到 → `positive_node_id` 填节点 ID，或 `positive_text` / `negative_text` 手动接线。**文本缓存节点例外**：自动读其运行时最近一次实际输出（文本缓存在采样链上游、必先于本节点执行，同一遍运行即可读到本轮最终文本，含 `prefix` / `trigger_text` 触发词前缀，无需跑两遍）；该节点本遍未执行时才退回静态 `override_text`
 - 已适配的第三方 LoRA 加载器（自动追溯，无需配置）：标准 `LoraLoader` / WAS `LoRA Loader`、rgthree `Power Lora Loader`、LoraManager `Lora Loader (LoraManager)` / `LoRA Text Loader` / `Lora Randomizer` / `Lora Stacker`（含 LORA_STACK 堆栈透传与 `lora_stack` 链接跟进）——以上在采样器 model 链上或经 LORA_STACK 侧链；easy-use `easy loraStack` / `easy loraSwitcher`（经 `optional_lora_stack` 链接从 `easy loraStackApply` / `easy fullLoader` 跟进，堆栈可串联、上游先应用，`toggle` 关时本级停用；switcher 只收 `select` 选中槽）、easy `xyPlot` 的 LoRA 轴（`XY inputs: Lora` 节点经 `x_values`/`y_values` 链接跟进）；LoraManager `Lora Cycler` / `Lora Pool` 的实际条目靠运行时随机/轮选，静态拿不到——请用 `lora_override` 手动填；其它冷门加载器用 `model_node_id` 指定，或 `lora_override` 手动填
 - 冷门封装导致采样参数 / 模型 / LoRA 追溯不到 → `sampler_node_id` 指定采样器解析、`model_node_id` 指定模型来源节点、`lora_node_id` 指定 LoRA 来源节点（LoRA 加载器不在 model 链上时用），或直接用 `seed_override` / `steps_override` / `lora_override` 手动覆盖
 - 多条独立采样流水线时取离本节点最近的采样器；`sampler_node_id` 可显式指定，绕过该推断

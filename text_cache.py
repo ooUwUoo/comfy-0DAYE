@@ -27,7 +27,10 @@ mode=自动，清空它即可恢复直通（面板标题栏「清空下框」按
   - trigger_text：optional + forceInput 纯端口，接 LoraManager 等加载器的 trigger_words 输出，
     随 LoRA 开关动态变化（仅 active 的 LoRA 贡献词）；未接/静音收 None 兜底空。
   - 手动框词在前、动态端口词在后，保序去重，空项自动跳过（兼容 LoraManager 的 ",, " 分隔）。
-  - 历史里记的是拼接后的完整文本；回填的全文若已带当前前缀则不重复拼接。
+  - 历史里只记**主体**（不含触发词），触发词每次运行按当前 prefix / trigger_text 重新拼到段首；
+    所以回填、换 LoRA、调换 LoRA 顺序都不会残留旧触发词或叠成两遍。
+    旧版历史条目可能自带触发词：正文已以当前触发词开头时不重复拼接（原样输出）。
+  - 抽屉另存一份「最近一次实际输出」last（含触发词的完整文本），供 SaveImageMetadata 静态追溯兜底。
 
 历史：
   - 按 history_key 分抽屉隔离。key = -1 表示「自动」：前端会在节点创建时把当前
@@ -37,7 +40,6 @@ mode=自动，清空它即可恢复直通（面板标题栏「清空下框」按
     丢最旧的）；「本次实际用过的文本」一律置顶（`_promote`）：回放旧条目（自动③索引>0 /
     显式历史模式 / 回填后运行）会移到 0 号位，整抽屉去重、总数不增，因此不会产生重复条目；
     只有全新文本才新增（`_record`）。
-  - 自动③ 给旧条目拼上新前缀时记 wb=[裸主体, 拼好文本]，下次换前缀先还原裸主体，避免叠前缀。
   - 持久化到 ComfyUI/user/0DAYE/text_cache_history/<history_key>.json：每个抽屉一个文件，
     记录变更只重写变动的那一个桶（短时间去抖合并写，节点执行结束时强制落盘）；重启自动恢复。
     旧版单文件 text_cache_history.json 在启动时自动拆分迁移，迁移后原名改名为
@@ -80,7 +82,8 @@ _LOCK = threading.RLock()
 # 「加入」单独一把锁：读文件→判重→追加必须整段串行，否则并发会把两行插成交错/重复
 _APPEND_LOCK = threading.RLock()
 
-# 模块级历史缓存：key -> {"texts": [最新在前], "wb": [裸主体, 拼好文本]?}
+# 模块级历史缓存：key -> {"texts": [最新在前，仅主体不含触发词], "last": 最近一次实际输出全文?}
+# （旧版的 wb=[裸主体, 拼好文本] 回写标记已废弃：历史不再存触发词，读取时直接忽略，下次写盘自然丢弃）
 _HISTORY = {}
 # 待落盘的桶（去抖合并写）
 _DIRTY = set()
@@ -110,24 +113,23 @@ def _bucket_path(key):
 
 
 def _decode_bucket(raw):
-    """把桶的 JSON 内容规范成 {"texts": [...], "wb": [...]?}；不认识的内容返回 None。
-    兼容两种落盘形态：纯文本列表（旧单文件的简写）与 {"texts": [...], "wb": [...]}。"""
+    """把桶的 JSON 内容规范成 {"texts": [...], "last": str?}；不认识的内容返回 None。
+    兼容两种落盘形态：纯文本列表（旧单文件的简写）与 {"texts": [...], "last": ...}。
+    旧版的 wb 键直接忽略（历史已不再存触发词，用不到回写还原）。"""
     if isinstance(raw, dict):
         texts = raw.get("texts")
-        wb = raw.get("wb")
+        last = raw.get("last")
     else:
-        texts, wb = raw, None
+        texts, last = raw, None
     if not isinstance(texts, list):
         return None
     texts = [t for t in texts if isinstance(t, str) and t][:MAX_HISTORY_MAX]
     if not texts:
         return None
     out = {"texts": texts}
-    # 回写标记：[裸主体, 拼好后的文本]；texts[0] 必须仍是那一条才有效
-    if (isinstance(wb, list) and len(wb) == 2
-            and all(isinstance(x, str) and x for x in wb)
-            and texts[0] == wb[1]):
-        out["wb"] = list(wb)
+    # 最近一次实际输出全文（含触发词）：SaveImageMetadata 静态追溯兜底读它
+    if isinstance(last, str):
+        out["last"] = last
     return out
 
 
@@ -166,9 +168,9 @@ def _bucket_payload(bucket):
     if not texts:
         return None
     data = {"texts": list(texts)}
-    wb = bucket.get("wb")
-    if isinstance(wb, list) and len(wb) == 2 and texts[0] == wb[1]:
-        data["wb"] = list(wb)
+    last = bucket.get("last")
+    if isinstance(last, str):
+        data["last"] = last
     return data
 
 
@@ -285,11 +287,11 @@ def _migrate_legacy_history():
                 else:
                     merged = _merge_texts(cur.get("texts") or [], bucket["texts"])
                     cur["texts"] = merged
-                    wb = cur.get("wb") or bucket.get("wb")
-                    if isinstance(wb, list) and merged and merged[0] == wb[1]:
-                        cur["wb"] = list(wb)
-                    else:
-                        cur.pop("wb", None)
+                    # 最近输出以桶里已有的为准，没有再取旧文件带来的
+                    if not isinstance(cur.get("last"), str):
+                        last = bucket.get("last")
+                        if isinstance(last, str):
+                            cur["last"] = last
                 _DIRTY.add(key)
                 migrated += 1
     # 先保证拆分结果落盘，再改名旧文件：中途失败时旧文件仍在，下次启动可重来
@@ -338,11 +340,16 @@ def clear_history(key):
 
 
 def latest_history_text(history_key):
-    """只读查询：某抽屉历史最新一条（无则 ""）。供同插件 SaveImageMetadata 静态追溯回退用——
+    """只读查询：某抽屉「最近一次实际输出」的完整文本（含触发词；无则 ""）。
+    供同插件 SaveImageMetadata 静态追溯回退用——
     文本缓存在采样链上游、必先于保存节点执行（拓扑序），同一遍运行内读到的就是本轮实际输出文本；
-    上游被静音时读到的是上一轮的冻结文本。只读，不创建空抽屉。"""
+    上游被静音时读到的是上一轮的冻结文本。只读，不创建空抽屉。
+    升级前的旧桶没有 last：退回历史首条（旧版历史存的就是拼接全文，仍是能拿到的最接近值）。"""
     with _LOCK:
-        texts = _HISTORY.get(_norm_key(history_key), {}).get("texts") or []
+        bucket = _HISTORY.get(_norm_key(history_key)) or {}
+        if isinstance(bucket.get("last"), str):
+            return bucket["last"]
+        texts = bucket.get("texts") or []
         return texts[0] if texts else ""
 
 
@@ -392,8 +399,8 @@ def _compose(body, prefix="", trigger_text=""):
     """把「手动 prefix 框 + 动态 trigger_text 端口」的触发词保序去重后，拼到主体段首。
 
     顺序：手动框词在前（用户显式控制优先），动态端口词在后；统一用 ", " 连接，恒居段首
-    （CLIP 位置注意力前段权重高）。主体已以该前缀开头时（典型：历史回填写入的是旧拼接全文）
-    不重复拼接，直接返回主体。
+    （CLIP 位置注意力前段权重高）。主体已以该前缀开头时（升级前的旧历史条目、用户手动粘贴的
+    全文已自带当前触发词）不重复拼接，直接返回主体。
     """
     body = body or ""
     terms, seen = [], set()
@@ -672,14 +679,13 @@ class TextCacheWithHistory(io.ComfyNode):
             bucket = _HISTORY.setdefault(key, {"texts": []})
             texts = bucket["texts"]
             # 把 history_max 调小后，即使本轮没有新增内容也要按新上限裁掉多余条目
-            dirty = len(texts) > cap
-            if dirty:
+            trimmed = len(texts) > cap
+            if trimmed:
                 del texts[cap:]
 
             # 模式只决定「主体」；触发词前缀在主体确定后统一拼
-            record = False  # 新主体是否需要入历史（自动①②/上游非空）
+            record = False  # 主体是否需要入历史（自动①②/上游非空）
             used_history = False  # 主体是否取自历史条目（自动③ / 显式历史模式）→ 用过即置顶
-            body_from_wb = False  # 主体是否由 wb 还原出的裸主体（首条回写产物）
             if mode == "上游":
                 body = text
                 record = bool(text)
@@ -696,35 +702,23 @@ class TextCacheWithHistory(io.ComfyNode):
                 else:
                     body = _pick(texts, history_index)
                     used_history = True
-                    # 本条是之前回写过的「裸主体 + 旧前缀」：必须换回裸主体再拼，
-                    # 否则改前缀后会叠成 "新前缀, 旧前缀, 主体"
-                    if history_index == 0:
-                        wb = bucket.get("wb")
-                        if wb and texts and texts[0] == wb[1]:
-                            body = wb[0]
-                            body_from_wb = True
 
-            # 历史记的是拼接后的完整文本：保存节点历史回退同遍即可读到含触发词的最终 prompt
+            # 历史只记主体、不记触发词：触发词每次运行按当前 prefix/trigger_text 重新拼，
+            # 所以回填、换 LoRA、调顺序都不会残留旧触发词（旧版的 wb 回写还原机制随之取消）。
+            # 实际输出（含触发词）另存为抽屉的 last，供 SaveImageMetadata 静态追溯兜底。
             out_text = _compose(body, prefix, trigger_text)
+            # 裁剪过的桶必须落盘：下面各分支都可能不改变历史（如重复回放首条）
+            changed = trimmed
             if used_history:
-                changed = _promote(texts, out_text, cap)  # 用过即置顶：含回放旧条目，不产生重复
+                changed = _promote(texts, body, cap) or changed  # 用过即置顶：回放旧条目只重排，不产生重复
             elif record:
-                # 回填旧条目（override_text 命中已有文本）改为提升而非插重复；新文本才新增
-                changed = (_promote(texts, out_text, cap) if out_text in texts
-                           else _record(texts, out_text, cap))
-            else:
-                changed = False
+                # 回填旧条目（override_text 命中已有主体）改为提升而非插重复；新文本才新增
+                changed = (_promote(texts, body, cap) if body in texts
+                           else _record(texts, body, cap)) or changed
+            if bucket.get("last") != out_text:
+                bucket["last"] = out_text
+                changed = True
             if changed:
-                # wb 只描述首条，且只在主体确定是裸文本时登记：
-                #   ① 未追加新前缀（out_text == body，含前缀关闭/前缀已在段首被早退）；
-                #   ② 主体由 wb 还原（裸主体 + 新前缀）。
-                # 其余（给来历不明的旧条目追加了新前缀）一律清空，避免下次错误还原。
-                if body and (out_text == body or body_from_wb):
-                    bucket["wb"] = [body, out_text]  # 记下裸主体，供下次换前缀时还原
-                else:
-                    bucket.pop("wb", None)
-                dirty = True
-            if dirty:
                 # 只标脏 + 去抖：连续多次记录合并成一次落盘，且只重写这一个桶文件
                 _mark_dirty_locked(key)
             hist_list = _preview(texts)
